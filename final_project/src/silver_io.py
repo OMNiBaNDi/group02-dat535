@@ -23,6 +23,51 @@ hourly_output_keys = {
     "hourly_gaps": ["monitor_id", "gap_kind", "gap_start_utc"],
 }
 
+# Hourly Silver columns used by the Gold calculations.
+GOLD_INPUT_COLUMNS = {
+    "ozone_enriched": {
+        "region": "string",
+        "year": "int",
+        "monitor_id": "string",
+        "weather_station_id": "string",
+        "mapping_id": "string",
+        "mapping_version": "string",
+        "hour_start_utc": "timestamp",
+        "ozone_ppm": "double",
+        "temperature_c": "double",
+    },
+    "hourly_coverage": {
+        "region": "string",
+        "year": "int",
+        "monitor_id": "string",
+        "station_id": "string",
+        "hour_start_utc": "timestamp",
+        "ozone_status": "string",
+    },
+    "monthly_coverage": {
+        "region": "string",
+        "year": "int",
+        "monitor_id": "string",
+        "station_id": "string",
+        "month_start_utc": "timestamp",
+        "calendar_hours": "bigint",
+        "eligible_ozone_hours": "bigint",
+        "eligible_temperature_hours": "bigint",
+        "shared_hours": "bigint",
+        "ozone_hours_without_temperature": "bigint",
+    },
+}
+
+
+def check_gold_input_schema(name, column_types):
+    """Require the Silver columns and Spark types used by Gold."""
+    for column, expected_type in GOLD_INPUT_COLUMNS.get(name, {}).items():
+        actual_type = column_types.get(column, "<missing>")
+        if actual_type != expected_type:
+            raise ValueError(
+                f"{name}.{column}: expected {expected_type}, got {actual_type}"
+            )
+
 
 def load_source_silver(
     manifest_path, context, *,
@@ -261,12 +306,14 @@ def read_hourly_files(bundle, datasets, contracts, *, spark, expected=None):
             .option("ignoreMissingFiles", "false")
             .parquet(*paths[name])
         )
+        actual_types = dict(table.dtypes)
+        check_gold_input_schema(name, actual_types)
         if (
             contract["schema_version"] != f"{name}-v1"
             or contract["key"] != hourly_output_keys[name]
             or table.columns != contract["column_order"]
             or table.columns != [field["name"] for field in info["schema"]["fields"]]
-            or dict(table.dtypes) != contract["columns"]
+            or actual_types != contract["columns"]
         ):
             raise ValueError(f"{name}: schema or key contract differs.")
 
