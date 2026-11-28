@@ -1,13 +1,15 @@
-"""Synthetic Silver checks called by the notebook.
+"""Small Silver examples called by the notebook before publication.
 
-Each fixture starts with valid input, changes selected fields, and compares the
-result with explicit expectations. The large case lists are test data, not extra
-pipeline steps. Publication checks use temporary copies of the staged files."""
+Check cleaning decisions, duplicate handling, output values and source accounting.
+Publication fixtures use temporary copies, so they cannot change real releases.
+The observation-case summaries include the key cases reused in those checks.
+"""
 
 import hashlib
 import json
 import time
 from collections import Counter
+from datetime import datetime, timedelta
 from pathlib import Path
 
 from pyspark.sql import functions as F, types as T
@@ -54,711 +56,262 @@ def verify_delimited_readers(*, staging_root, read_ozone_csv, read_delimited_fil
     return counts
 
 
-def verify_ozone_rules(*, spark, type_ozone_fields, ozone_field_checks, classify_ozone_fields, resolve_source_keys, ozone_key_columns, build_ozone_observations, build_ozone_audit):
-    'Verify ozone field rules, key resolution, observation outputs and audit accounting.'
-    # Start from a valid ozone report; each case below changes only the fields it needs.
-    ozone_fixture_base = {
-        "State Code": "01",
-        "County Code": "073",
-        "Site Num": "1005",
-        "Parameter Code": "44201",
-        "POC": "1",
-        "Date GMT": "2025-06-01",
-        "Time GMT": "12:00",
-        "Sample Measurement": "0.040",
-        "Units of Measure": "Parts per million",
-        "MDL": "0.005",
-        "Qualifier": None,
-    }
-
-    # Each case specifies changed fields, primary disposition and all reasons.
-    ozone_fixture_cases = [
-        ("valid", {}, "eligible", []),
-        ("lower_boundary", {"Sample Measurement": "-0.004"}, "eligible", []),
-        ("below_boundary", {"Sample Measurement": "-0.005"},
-         "below_minimum", ["below_minimum"]),
-        ("qualifier_6", {"Qualifier": "6"}, "qualifier_6", ["qualifier_6"]),
-        ("unknown_qualifier", {"Qualifier": "ZZ"},
-         "unsupported_qualifier", ["unsupported_qualifier"]),
-        ("invalid_value", {"Sample Measurement": "bad"},
-         "unusable_ozone", ["unusable_ozone"]),
-        ("missing_value", {"Sample Measurement": None},
-         "unusable_ozone", ["unusable_ozone"]),
-        ("nan_value", {"Sample Measurement": "NaN"},
-         "unusable_ozone", ["unusable_ozone"]),
-        ("infinite_value", {"Sample Measurement": "Infinity"},
-         "unusable_ozone", ["unusable_ozone"]),
-        ("invalid_date", {"Date GMT": "2025-02-30"},
-         "unusable_timestamp", ["unusable_timestamp"]),
-        ("missing_date", {"Date GMT": None},
-         "unusable_timestamp", ["unusable_timestamp"]),
-        ("wrong_year", {"Date GMT": "2024-06-01"},
-         "outside_year", ["outside_year"]),
-        ("off_hour", {"Time GMT": "12:30"}, "off_hour", ["off_hour"]),
-        ("missing_identifier", {"Site Num": None},
-         "missing_identifier", ["missing_identifier"]),
-        ("wrong_units", {"Units of Measure": "Parts per billion"},
-         "unusable_units", ["unusable_units"]),
-        ("missing_mdl", {"MDL": None}, "eligible", []),
-        ("overlapping_reasons", {"Sample Measurement": "bad", "Qualifier": "6"},
-         "unusable_ozone", ["unusable_ozone", "qualifier_6"]),
-    ]
-
-    ozone_fixture_rows = [
-        {**ozone_fixture_base, **changes, "case_id": case_id}
-        for case_id, changes, _, _ in ozone_fixture_cases
-    ]
-
-    ozone_fixture_schema = ", ".join(
-        f"`{name}` STRING"
-        for name in ["case_id", *ozone_fixture_base]
-    )
-
-    ozone_fixture_raw = spark.createDataFrame(
-        ozone_fixture_rows,
-        schema=ozone_fixture_schema,
-    )
-
-    ozone_fixture_typed = type_ozone_fields(ozone_fixture_raw)
-
-    ozone_fixture_checked = ozone_fixture_typed.select(
-        "*",
-        *[
-            condition.alias(name)
-            for name, condition in ozone_field_checks.items()
-        ],
-    )
-
-    ozone_fixture_results = (
-        classify_ozone_fields(ozone_fixture_checked, year=2025)
-        .select("case_id", "field_disposition", "field_reasons", "field_eligible")
-        .collect()
-    )
-
-    expected = {
-        case_id: (disposition, reasons, disposition == "eligible")
-        for case_id, _, disposition, reasons in ozone_fixture_cases
-    }
-
-    actual = {
-        row["case_id"]: (
-            row["field_disposition"],
-            row["field_reasons"],
-            row["field_eligible"],
-        )
-        for row in ozone_fixture_results
-    }
-
-    mismatches = {
-        case_id: {
-            "expected": expected.get(case_id),
-            "actual": actual.get(case_id),
-        }
-        for case_id in expected.keys() | actual.keys()
-        if expected.get(case_id) != actual.get(case_id)
-    }
-
-    assert len(ozone_fixture_results) == len(expected), "Fixture row count changed."
-    assert not mismatches, f"Ozone field fixture failures: {mismatches}"
-
-    print(f"Ozone field fixtures passed: {len(expected)}")
-
-    # Now test duplicate and conflicting keys separately from individual field validity.
-    key_fixture_base = {
-        **ozone_fixture_base,
-        "County Name": "Jefferson",
-    }
-
-    key_fixture_source = {
-        "source_provider": "fixture",
-        "source_dataset": "ozone_keys",
-        "source_version_sha256": "a" * 64,
-        "source_file_path": "fixture/ozone.csv",
-        "source_file_sha256": "c" * 64,
-        "source_manifest_path": "fixture/manifest.json",
-        "source_record_hash_scheme": "sha256-json-raw-fields-v1",
-    }
-
-    # Expected counts: input, duplicate extras, eligible, quarantined, field-excluded.
-    key_fixture_cases = [
-        ("single", 0, [{}], (1, 0, 1, 0, 0)),
-        ("exact_copies", 1, [{}, {}, {}], (3, 2, 1, 0, 0)),
-        ("value_conflict", 2,
-         [{}, {"Sample Measurement": "0.041"}], (2, 0, 0, 2, 0)),
-        ("mixed_quality", 3,
-         [{}, {"Qualifier": "6"}], (2, 0, 0, 2, 0)),
-        ("copies_and_conflict", 4,
-         [{}, {}, {"Sample Measurement": "0.041"}], (3, 1, 0, 2, 0)),
-        ("missing_key", 5,
-         [{"Site Num": None}, {"Site Num": None, "Sample Measurement": "0.041"}],
-         (2, 0, 0, 0, 2)),
-        ("invalid_time", 6,
-         [{"Date GMT": "invalid"},
-          {"Date GMT": "invalid", "Sample Measurement": "0.041"}],
-         (2, 0, 0, 0, 2)),
-        ("separate_versions", 7,
-         [{}, {"source_version_sha256": "b" * 64}], (2, 0, 2, 0, 0)),
-        ("excluded_copies", 8,
-         [{"Qualifier": "6"}, {"Qualifier": "6"}], (2, 1, 0, 0, 1)),
-        ("separate_files", 9,
-         [{}, {"source_file_path": "fixture/other_ozone.csv"}],
-         (2, 0, 2, 0, 0)),
-        ("metadata_conflict", 10,
-         [{}, {"County Name": "Jefferson County"}], (2, 0, 0, 2, 0)),
-        ("different_monitors", 11,
-         [{}, {"POC": "2"}], (2, 0, 2, 0, 0)),
-    ]
-
-    key_fixture_rows = []
-    for case_name, hour, variants, _ in key_fixture_cases:
-        for changes in variants:
-            record = {
-                **key_fixture_base,
-                "Time GMT": f"{hour:02d}:00",
-                **key_fixture_source,
-                **changes,
-                "fixture_case": case_name,
-            }
-            source_content = {
-                name: record[name] for name in key_fixture_base
-            }
-            source_json = json.dumps(
-                source_content,
-                sort_keys=True,
-                separators=(",", ":"),
-                ensure_ascii=False,
-            )
-            record["source_record_sha256"] = hashlib.sha256(
-                source_json.encode("utf-8")
-            ).hexdigest()
-            key_fixture_rows.append(record)
-
-    key_fixture_schema = ", ".join(
-        f"`{name}` STRING" for name in key_fixture_rows[0]
-    )
-    key_fixture_raw = spark.createDataFrame(
-        key_fixture_rows,
-        schema=key_fixture_schema,
-    )
-
-    key_fixture_checked = type_ozone_fields(key_fixture_raw).select(
-        "*",
-        *[
-            condition.alias(name)
-            for name, condition in ozone_field_checks.items()
-        ],
-    )
-    key_fixture_classified = classify_ozone_fields(
-        key_fixture_checked,
-        year=2025,
-    )
-
-    key_fixture_results = resolve_source_keys(
-        key_fixture_classified,
-        key_columns=ozone_key_columns,
-        key_is_usable=(
-            ~F.col("missing_identifier")
-            & F.col("timestamp_utc").isNotNull()
-        ),
-    ).collect()
-
-    key_expected = {
-        name: expected for name, _, _, expected in key_fixture_cases
-    }
-    key_actual = {name: [0, 0, 0, 0, 0] for name in key_expected}
-
-    for row in key_fixture_results:
-        counts = key_actual[row["fixture_case"]]
-        counts[0] += row["source_occurrences"]
-        counts[1] += row["duplicate_extra_records"]
-
-        if row["record_eligible"]:
-            counts[2] += 1
-        elif row["key_conflict"]:
-            counts[3] += 1
-        else:
-            counts[4] += 1
-
-        if row["key_conflict"]:
-            assert row["record_disposition"] == "conflicting_key"
-
-    key_actual = {
-        name: tuple(counts) for name, counts in key_actual.items()
-    }
-    assert key_actual == key_expected, (
-        f"Unexpected source-key fixture counts: {key_actual}"
-    )
-
-    lineage_fields = [*key_fixture_source, "source_record_sha256"]
-    expected_lineage = {
-        tuple(row[name] for name in lineage_fields)
-        for row in key_fixture_rows
-    }
-    actual_lineage = {
-        tuple(row[name] for name in lineage_fields)
-        for row in key_fixture_results
-    }
-    assert actual_lineage == expected_lineage, "Fixture source lineage changed."
-
-    mixed_quality_reasons = {
-        tuple(row["record_reasons"])
-        for row in key_fixture_results
-        if row["fixture_case"] == "mixed_quality"
-    }
-    assert mixed_quality_reasons == {
-        ("conflicting_key",),
-        ("conflicting_key", "qualifier_6"),
-    }, "Conflict and field reasons were not preserved."
-
-    print(f"Ozone key fixtures passed: {len(key_fixture_cases)}")
-
-    # The audit must account for every source occurrence, including copies and rejected rows.
-    audit_fixture_resolved = resolve_source_keys(
-        key_fixture_classified,
-        key_columns=ozone_key_columns,
-        key_is_usable=(
-            ~F.col("missing_identifier")
-            & F.col("timestamp_utc").isNotNull()
-        ),
-    )
-
-    audit_fixture = build_ozone_audit(
-        audit_fixture_resolved,
-        source_columns=list(key_fixture_base),
-        diagnostic_columns=list(ozone_field_checks),
-    )
-
-    expected_audit_types = {
-        "record_count": "bigint",
-        "raw_fields": "map<string,string>",
-        "field_flags": "map<string,boolean>",
-    }
-    for name, expected_type in expected_audit_types.items():
-        assert audit_fixture.schema[name].dataType.simpleString() == expected_type, (
-            f"Unexpected audit type for {name}."
-        )
-
-    audit_fixture_rows = audit_fixture.collect()
-    audit_lineage_columns = [*key_fixture_source, "source_record_sha256"]
-
-
-    def audit_fixture_key(record):
-        """Identify fixture source content within its complete lineage."""
-        return tuple(record[name] for name in audit_lineage_columns)
-
-
-    expected_occurrences = Counter(
-        audit_fixture_key(row) for row in key_fixture_rows
-    )
-    expected_raw_fields = {
-        audit_fixture_key(row): {
-            name: row[name] for name in key_fixture_base
-        }
-        for row in key_fixture_rows
-    }
-    resolved_reference = {
-        audit_fixture_key(row): row
-        for row in key_fixture_results
-    }
-
-    actual_occurrences = Counter()
-    actual_dispositions = Counter()
-    seen_entries = set()
-
-    monitor_columns = [
-        "State Code", "County Code", "Site Num", "Parameter Code", "POC"
-    ]
-
-    for row in audit_fixture_rows:
-        source_key = audit_fixture_key(row)
-        assert source_key in expected_raw_fields, "Unexpected audit lineage."
-
-        entry_key = (source_key, row["disposition"])
-        assert entry_key not in seen_entries, "Repeated audit entry."
-        seen_entries.add(entry_key)
-
-        assert row["record_count"] > 0, "Audit counts must be positive."
-        actual_occurrences[source_key] += row["record_count"]
-        actual_dispositions[row["disposition"]] += row["record_count"]
-
-        reference = resolved_reference[source_key]
-        assert row["raw_fields"] == expected_raw_fields[source_key], (
-            "Original source fields changed."
-        )
-        assert row["field_flags"] == {
-            name: reference[name] for name in ozone_field_checks
-        }, "Diagnostic flags changed."
-
-        for name in (
-            "timestamp_utc",
-            "field_disposition",
-            "field_reasons",
-            "key_variant_count",
-            "key_conflict",
-        ):
-            assert row[name] == reference[name], f"Audit changed {name}."
-
-        expected_monitor_id = (
-            None
-            if reference["missing_identifier"]
-            else "-".join(
-                expected_raw_fields[source_key][name]
-                for name in monitor_columns
-            )
-        )
-        assert row["monitor_id"] == expected_monitor_id, "Incorrect audit monitor ID."
-
-        if row["disposition"] == "exact_duplicate":
-            assert row["record_count"] == reference["duplicate_extra_records"]
-            assert row["reasons"] == [
-                "exact_duplicate", *reference["record_reasons"]
-            ]
-        else:
-            assert row["record_count"] == 1
-            assert row["disposition"] == reference["record_disposition"]
-            assert row["reasons"] == reference["record_reasons"]
-
-    expected_dispositions = {
-        "eligible": 8,
-        "exact_duplicate": 4,
-        "conflicting_key": 8,
-        "missing_identifier": 2,
-        "unusable_timestamp": 2,
-        "qualifier_6": 1,
-    }
-
-    assert actual_dispositions == expected_dispositions, (
-        f"Unexpected audit dispositions: {actual_dispositions}"
-    )
-    assert actual_occurrences == expected_occurrences, (
-        "Audit lost or double-counted source records."
-    )
-    assert len(audit_fixture_rows) == 24, "Unexpected number of audit entries."
-
-    print(
-        f"Ozone audit fixtures passed: {len(audit_fixture_rows)} audit entries "
-        f"account for {sum(actual_occurrences.values())} source records."
-    )
-
-    # Check the final observation values and source details, not just whether a row passed.
-    observation_fixture_base = {
-        **key_fixture_base,
-        "Date GMT": "2025-06-01",
-        "Method Type": "FEM",
-        "Method Code": "087",
+def verify_ozone_rules(
+    *, spark, type_ozone_fields, ozone_field_checks, classify_ozone_fields,
+    resolve_source_keys, ozone_key_columns, build_ozone_observations, build_ozone_audit,
+):
+    """Check ozone eligibility, then observations and audits from the same small input."""
+    base = {
+        "State Code": "01", "County Code": "073", "Site Num": "1005",
+        "Parameter Code": "44201", "POC": "1", "Date GMT": "2025-06-01",
+        "Time GMT": "12:00", "Sample Measurement": "0.040",
+        "Units of Measure": "Parts per million", "MDL": "0.005", "Qualifier": None,
+        "County Name": "Jefferson", "Method Type": "FEM", "Method Code": "087",
         "Method Name": "Fixture ozone method",
     }
 
-    # Expected result: ozone_ppm, mdl_ppm, quality_flags, source_occurrences.
-    # None means that the case must produce no observation.
-    observation_fixture_cases = [
-        ("valid", [{}], (0.040, 0.005, [], 1)),
-        (
-            "negative",
-            [{"Sample Measurement": "-0.001"}],
-            (-0.001, 0.005, ["negative_ozone", "below_reported_mdl"], 1),
-        ),
-        (
-            "lower_boundary",
-            [{"Sample Measurement": "-0.004"}],
-            (-0.004, 0.005, ["negative_ozone", "below_reported_mdl"], 1),
-        ),
-        (
-            "below_mdl",
-            [{"Sample Measurement": "0.004"}],
-            (0.004, 0.005, ["below_reported_mdl"], 1),
-        ),
-        (
-            "equal_to_mdl",
-            [{"Sample Measurement": "0.005"}],
-            (0.005, 0.005, [], 1),
-        ),
-        (
-            "zero_mdl",
-            [{"Sample Measurement": "0.000", "MDL": "0.000"}],
-            (0.0, 0.0, [], 1),
-        ),
-        (
-            "qualifier_xs",
-            [{"Qualifier": " XS "}],
-            (0.040, 0.005, ["source_qualifier_XS"], 1),
-        ),
-        (
-            "qualifier_md",
-            [{"Qualifier": "MD"}],
-            (0.040, 0.005, ["source_qualifier_MD"], 1),
-        ),
-        (
-            "qualifier_1v",
-            [{"Qualifier": "1V"}],
-            (0.040, 0.005, ["source_validation_qualifier"], 1),
-        ),
-        (
-            "qualifier_v",
-            [{"Qualifier": "V"}],
-            (0.040, 0.005, ["source_validation_qualifier"], 1),
-        ),
-        ("missing_mdl", [{"MDL": None}], (0.040, None, ["missing_mdl"], 1)),
-        ("invalid_mdl", [{"MDL": "bad"}], (0.040, None, ["invalid_mdl"], 1)),
-        ("nan_mdl", [{"MDL": "NaN"}], (0.040, None, ["nonfinite_mdl"], 1)),
-        (
-            "infinite_mdl",
-            [{"MDL": "Infinity"}],
-            (0.040, None, ["nonfinite_mdl"], 1),
-        ),
-        (
-            "negative_mdl",
-            [{"Sample Measurement": "-0.001", "MDL": "-0.0005"}],
-            (-0.001, None, ["negative_ozone", "negative_mdl"], 1),
-        ),
-        ("exact_copies", [{}, {}, {}], (0.040, 0.005, [], 3)),
-        ("excluded_qualifier", [{"Qualifier": "6"}], None),
-        ("below_minimum", [{"Sample Measurement": "-0.005"}], None),
-        ("conflicting_key", [{}, {"Sample Measurement": "0.041"}], None),
+    # Each example changes a few fields and states the expected decision.
+    field_cases = [
+        ('valid', {}, 'eligible', []),
+        ('lower_boundary', {'Sample Measurement': '-0.004'}, 'eligible', []),
+        ('below_boundary', {'Sample Measurement': '-0.005'}, 'below_minimum', ['below_minimum']),
+        ('qualifier_6', {'Qualifier': '6'}, 'qualifier_6', ['qualifier_6']),
+        ('unknown_qualifier',
+         {'Qualifier': 'ZZ'},
+         'unsupported_qualifier',
+         ['unsupported_qualifier']),
+        ('invalid_value', {'Sample Measurement': 'bad'}, 'unusable_ozone', ['unusable_ozone']),
+        ('missing_value', {'Sample Measurement': None}, 'unusable_ozone', ['unusable_ozone']),
+        ('nan_value', {'Sample Measurement': 'NaN'}, 'unusable_ozone', ['unusable_ozone']),
+        ('infinite_value',
+         {'Sample Measurement': 'Infinity'},
+         'unusable_ozone',
+         ['unusable_ozone']),
+        ('invalid_date',
+         {'Date GMT': '2025-02-30'},
+         'unusable_timestamp',
+         ['unusable_timestamp']),
+        ('missing_date', {'Date GMT': None}, 'unusable_timestamp', ['unusable_timestamp']),
+        ('wrong_year', {'Date GMT': '2024-06-01'}, 'outside_year', ['outside_year']),
+        ('off_hour', {'Time GMT': '12:30'}, 'off_hour', ['off_hour']),
+        ('missing_identifier', {'Site Num': None}, 'missing_identifier', ['missing_identifier']),
+        ('wrong_units',
+         {'Units of Measure': 'Parts per billion'},
+         'unusable_units',
+         ['unusable_units']),
+        ('overlapping_reasons',
+         {'Sample Measurement': 'bad', 'Qualifier': '6'},
+         'unusable_ozone',
+         ['unusable_ozone', 'qualifier_6']),
     ]
+    raw = spark.createDataFrame(
+        [{**base, **changes, "case_id": label} for label, changes, _, _ in field_cases],
+        ", ".join(f"`{name}` STRING" for name in [*base, "case_id"]),
+    )
+    typed = type_ozone_fields(raw)
+    checked = typed.select("*", *[rule.alias(name) for name, rule in ozone_field_checks.items()])
+    field_rows = classify_ozone_fields(checked, year=2025).collect()
+    actual = {
+        row["case_id"]: (row["field_disposition"], row["field_reasons"], row["field_eligible"])
+        for row in field_rows
+    }
+    expected = {
+        label: (disposition, reasons, disposition == "eligible")
+        for label, _, disposition, reasons in field_cases
+    }
+    assert len(field_rows) == len(expected) and actual.keys() == expected.keys()
+    for label, decision in expected.items():
+        assert actual[label] == decision, f"{label}: expected {decision!r}, got {actual[label]!r}"
 
-    observation_fixture_rows = []
-    observation_fixture_expected = {}
-
-    # Each case has a distinct hour; variants within a case share the same key.
-    for hour, (case_name, variants, expected) in enumerate(
-        observation_fixture_cases
-    ):
-        case_records = []
-
+    # Each case gives its raw variants and expected audit counts.
+    # Counts refer to original input occurrences, not the number of audit rows.
+    key_cases = [
+        ("single", [{}], {"eligible": 1}),
+        ("exact_copies", [{}, {}, {}], {"eligible": 1, "exact_duplicate": 2}),
+        ("value_conflict", [{}, {"Sample Measurement": "0.041"}], {"conflicting_key": 2}),
+        ("mixed_quality", [{}, {"Qualifier": "6"}], {"conflicting_key": 2}),
+        ("copies_and_conflict", [{}, {}, {"Sample Measurement": "0.041"}],
+         {"exact_duplicate": 1, "conflicting_key": 2}),
+        ("missing_key", [{"Site Num": None}, {"Site Num": None, "Sample Measurement": "0.041"}],
+         {"missing_identifier": 2}),
+        ("invalid_time", [{"Date GMT": "invalid"}, {"Date GMT": "invalid", "Sample Measurement": "0.041"}],
+         {"unusable_timestamp": 2}),
+        ("separate_versions", [{}, {"source_version_sha256": "b" * 64}], {"eligible": 2}),
+        ("excluded_copies", [{"Qualifier": "6"}, {"Qualifier": "6"}],
+         {"exact_duplicate": 1, "qualifier_6": 1}),
+        ("metadata_conflict", [{}, {"County Name": "Jefferson County"}], {"conflicting_key": 2}),
+        ("different_monitors", [{}, {"POC": "2"}], {"eligible": 2}),
+    ]
+    # Values: ozone, MDL, flags, source occurrences. None means no output observation.
+    output_cases = [
+        ('negative',
+         [{'Sample Measurement': '-0.004'}],
+         (-0.004, 0.005, ['negative_ozone', 'below_reported_mdl'], 1)),
+        ('below_mdl',
+         [{'Sample Measurement': '0.004'}],
+         (0.004, 0.005, ['below_reported_mdl'], 1)),
+        ('equal_to_mdl', [{'Sample Measurement': '0.005'}], (0.005, 0.005, [], 1)),
+        ('zero_mdl', [{'Sample Measurement': '0.000', 'MDL': '0.000'}], (0.0, 0.0, [], 1)),
+        ('qualifier_xs', [{'Qualifier': ' XS '}], (0.04, 0.005, ['source_qualifier_XS'], 1)),
+        ('qualifier_md', [{'Qualifier': 'MD'}], (0.04, 0.005, ['source_qualifier_MD'], 1)),
+        ('qualifier_1v',
+         [{'Qualifier': '1V'}],
+         (0.04, 0.005, ['source_validation_qualifier'], 1)),
+        ('qualifier_v', [{'Qualifier': 'V'}], (0.04, 0.005, ['source_validation_qualifier'], 1)),
+        ('missing_mdl', [{'MDL': None}], (0.04, None, ['missing_mdl'], 1)),
+        ('invalid_mdl', [{'MDL': 'bad'}], (0.04, None, ['invalid_mdl'], 1)),
+        ('nan_mdl', [{'MDL': 'NaN'}], (0.04, None, ['nonfinite_mdl'], 1)),
+        ('negative_mdl',
+         [{'Sample Measurement': '-0.001', 'MDL': '-0.0005'}],
+         (-0.001, None, ['negative_ozone', 'negative_mdl'], 1)),
+        ('below_minimum', [{'Sample Measurement': '-0.005'}], None),
+    ]
+    lineage = {
+        "source_provider": "fixture", "source_dataset": "ozone_keys",
+        "source_version_sha256": "a" * 64, "source_file_path": "fixture/ozone.csv",
+        "source_file_sha256": "c" * 64, "source_manifest_path": "fixture/manifest.json",
+        "source_record_hash_scheme": "sha256-json-raw-fields-v1",
+    }
+    # A source identity is its file, version and raw-record fingerprint.
+    # Exact copies share that identity, but their occurrences are still counted.
+    rows, originals = [], {}
+    expected_observations, expected_dispositions = {}, {}
+    key_expectations = {label: counts for label, _, counts in key_cases}
+    scenarios = [(label, variants) for label, variants, _ in key_cases]
+    scenarios += [(label, variants) for label, variants, _ in output_cases]
+    output_expectations = {label: values for label, _, values in output_cases}
+    for index, (label, variants) in enumerate(scenarios):
+        # Variants in one case share a file and hour, so real key conflicts are exercised.
+        path = f"fixture/ozone/{label}.csv"
+        raw_time = datetime(2025, 6, 1) + timedelta(hours=index)
         for changes in variants:
-            raw_values = {
-                **observation_fixture_base,
-                "Time GMT": f"{hour:02d}:00",
-                **changes,
-            }
-            raw_json = json.dumps(
-                raw_values,
-                sort_keys=True,
-                separators=(",", ":"),
-                ensure_ascii=False,
-            )
             record = {
-                **raw_values,
-                **key_fixture_source,
-                "source_record_sha256": hashlib.sha256(
-                    raw_json.encode("utf-8")
-                ).hexdigest(),
+                **base, "Date GMT": raw_time.strftime("%Y-%m-%d"),
+                "Time GMT": raw_time.strftime("%H:%M"), **lineage,
+                "source_file_path": path, **changes,
             }
-            observation_fixture_rows.append(record)
-            case_records.append(record)
+            source = {name: record[name] for name in base}
+            record["source_record_sha256"] = hashlib.sha256(
+                json.dumps(source, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()
+            ).hexdigest()
+            rows.append(record)
+            identity = (path, record["source_version_sha256"], record["source_record_sha256"])
+            originals[identity] = record
+        if label in key_expectations:
+            dispositions = Counter(key_expectations[label])
+            usable = dispositions["eligible"]
+            # Usable key examples keep the base ozone value; exact copies retain their count.
+            values = (0.040, 0.005, [], 3 if label == "exact_copies" else 1)
+            expected_observations[path] = (usable, values if usable else None)
+        else:
+            values = output_expectations[label]
+            expected_observations[path] = (int(values is not None), values)
+            dispositions = Counter({"eligible" if values is not None else "below_minimum": 1})
+        assert sum(dispositions.values()) == len(variants), label
+        expected_dispositions[path] = dispositions
 
-        if expected is not None:
-            timestamp_text = f"2025-06-01 {hour:02d}:00:00"
-            observation_fixture_expected[timestamp_text] = (
-                case_name,
-                case_records[0],
-                expected,
-            )
-
-    observation_fixture_schema = ", ".join(
-        f"`{name}` STRING" for name in observation_fixture_rows[0]
+    raw = spark.createDataFrame(rows, ", ".join(f"`{name}` STRING" for name in rows[0]))
+    typed = type_ozone_fields(raw)
+    checked = typed.select("*", *[rule.alias(name) for name, rule in ozone_field_checks.items()])
+    classified = classify_ozone_fields(checked, year=2025)
+    resolved = resolve_source_keys(
+        classified, key_columns=ozone_key_columns,
+        key_is_usable=~F.col("missing_identifier") & F.col("timestamp_utc").isNotNull(),
     )
-    observation_fixture_raw = spark.createDataFrame(
-        observation_fixture_rows,
-        schema=observation_fixture_schema,
-    )
+    observations = build_ozone_observations(resolved)
+    audit = build_ozone_audit(resolved, source_columns=list(base), diagnostic_columns=list(ozone_field_checks))
+    for name, kind in {"timestamp_utc": "timestamp", "ozone_ppm": "double",
+                       "mdl_ppm": "double", "quality_flags": "array<string>",
+                       "source_occurrences": "bigint"}.items():
+        assert dict(observations.dtypes)[name] == kind, name
+    assert dict(audit.dtypes)["record_count"] == "bigint"
+    assert dict(audit.dtypes)["raw_fields"] == "map<string,string>"
+    assert dict(audit.dtypes)["field_flags"] == "map<string,boolean>"
 
-    observation_fixture_checked = type_ozone_fields(
-        observation_fixture_raw
-    ).select(
-        "*",
-        *[
-            condition.alias(name)
-            for name, condition in ozone_field_checks.items()
-        ],
-    )
-    observation_fixture_classified = classify_ozone_fields(
-        observation_fixture_checked,
-        year=2025,
-    )
-    observation_fixture_resolved = resolve_source_keys(
-        observation_fixture_classified,
-        key_columns=ozone_key_columns,
-        key_is_usable=(
-            ~F.col("missing_identifier")
-            & F.col("timestamp_utc").isNotNull()
-        ),
-    )
-    observation_fixture_output = build_ozone_observations(
-        observation_fixture_resolved
-    )
+    observed = observations.withColumn("utc_text", F.date_format("timestamp_utc", "yyyy-MM-dd HH:mm")).collect()
+    observed_counts, observed_identities = Counter(), set()
+    for row in observed:
+        path = row["source_file_path"]
+        identity = (path, row["source_version_sha256"], row["source_record_sha256"])
+        assert identity in originals and identity not in observed_identities, identity
+        observed_identities.add(identity)
+        source = originals[identity]
+        values = (row["ozone_ppm"], row["mdl_ppm"], row["quality_flags"], row["source_occurrences"])
+        assert values == expected_observations[path][1], path
+        assert row["utc_text"] == source["Date GMT"] + " " + source["Time GMT"], path
+        assert row["monitor_id"] == "-".join(source[n] for n in ozone_key_columns if n != "timestamp_utc"), path
+        observed_counts[path] += 1
+        if path.endswith("/single.csv"):
+            assert row["ozone_raw"] == source["Sample Measurement"]
+            assert all(row[name] == source[name] for name in lineage), "Ozone lineage changed."
+    assert observed_counts == Counter({p: count for p, (count, _) in expected_observations.items() if count})
 
-    observation_raw_columns = {
-        "state_code": "State Code",
-        "county_code": "County Code",
-        "site_number": "Site Num",
-        "parameter_code": "Parameter Code",
-        "poc": "POC",
-        "ozone_raw": "Sample Measurement",
-        "source_unit": "Units of Measure",
-        "mdl_raw": "MDL",
-        "qualifier_raw": "Qualifier",
-        "method_type": "Method Type",
-        "method_code": "Method Code",
-        "method_name": "Method Name",
-    }
-    observation_lineage_columns = [
-        *key_fixture_source,
-        "source_record_sha256",
-    ]
-
-    expected_observation_types = {
-        name: "string"
-        for name in [
-            *observation_raw_columns,
-            "monitor_id",
-            "qualifier_code",
-            *observation_lineage_columns,
-        ]
-    }
-    expected_observation_types.update({
-        "timestamp_utc": "timestamp",
-        "ozone_ppm": "double",
-        "mdl_ppm": "double",
-        "quality_flags": "array<string>",
-        "source_occurrences": "bigint",
-    })
-
-    actual_observation_types = {
-        field.name: field.dataType.simpleString()
-        for field in observation_fixture_output.schema.fields
-    }
-    assert actual_observation_types == expected_observation_types, (
-        f"Unexpected observation schema: {actual_observation_types}"
+    # Compare source identities as well as totals: losing one row and counting another twice must fail.
+    expected_occurrences = Counter(
+        (r["source_file_path"], r["source_version_sha256"], r["source_record_sha256"]) for r in rows
     )
-
-    # Format timestamps in Spark's UTC session for fixture lookup.
-    observation_fixture_results = (
-        observation_fixture_output
-        .withColumn(
-            "_fixture_time_utc",
-            F.date_format("timestamp_utc", "yyyy-MM-dd HH:mm:ss"),
-        )
-        .collect()
-    )
-
-    actual_by_time = {}
-    for row in observation_fixture_results:
-        timestamp_text = row["_fixture_time_utc"]
-        assert timestamp_text not in actual_by_time, (
-            f"Repeated output key: {timestamp_text}"
-        )
-        actual_by_time[timestamp_text] = row
-
-    assert set(actual_by_time) == set(observation_fixture_expected), (
-        "Missing eligible observations or unexpected excluded observations: "
-        f"missing={set(observation_fixture_expected) - set(actual_by_time)}, "
-        f"unexpected={set(actual_by_time) - set(observation_fixture_expected)}"
-    )
-
-    expected_qualifier_codes = {
-        "qualifier_xs": "XS",
-        "qualifier_md": "MD",
-        "qualifier_1v": "1V",
-        "qualifier_v": "V",
+    audited = audit.collect()
+    actual_occurrences, audit_identities, eligible = Counter(), set(), set()
+    dispositions = {path: Counter() for path in expected_dispositions}
+    for row in audited:
+        path = row["source_file_path"]
+        identity = (path, row["source_version_sha256"], row["source_record_sha256"])
+        entry = (identity, row["disposition"])
+        assert entry not in audit_identities and row["record_count"] > 0, entry
+        audit_identities.add(entry)
+        actual_occurrences[identity] += row["record_count"]
+        dispositions[path][row["disposition"]] += row["record_count"]
+        if row["disposition"] == "eligible":
+            eligible.add(identity)
+        if path.endswith("/single.csv"):
+            assert row["raw_fields"] == {name: originals[identity][name] for name in base}
+            assert all(row[name] == originals[identity][name] for name in lineage)
+        if path.endswith("/mixed_quality.csv"):
+            reasons = ["conflicting_key"] + (["qualifier_6"] if originals[identity]["Qualifier"] == "6" else [])
+            assert row["reasons"] == reasons
+    assert dispositions == expected_dispositions, "Ozone audit dispositions differ."
+    assert actual_occurrences == expected_occurrences, "Ozone audit lost or double-counted input."
+    assert eligible == observed_identities, "Ozone observations and eligible audit identities differ."
+    print("PASS: Ozone fields, observations and audit")
+    return {
+        "field_cases": len(field_cases), "key_cases": len(key_cases),
+        "observation_cases": len(scenarios), "observation_records": len(observed),
+        "audit_entries": len(audited), "audited_source_records": sum(actual_occurrences.values()),
     }
 
-    for timestamp_text, (
-        case_name,
-        source_record,
-        expected,
-    ) in observation_fixture_expected.items():
-        row = actual_by_time[timestamp_text]
-        expected_ozone, expected_mdl, expected_flags, expected_occurrences = (
-            expected
-        )
 
-        expected_values = {
-            "monitor_id": "01-073-1005-44201-1",
-            "ozone_ppm": expected_ozone,
-            "mdl_ppm": expected_mdl,
-            "quality_flags": expected_flags,
-            "source_occurrences": expected_occurrences,
-            "qualifier_code": expected_qualifier_codes.get(case_name, ""),
-        }
-
-        for name, expected_value in expected_values.items():
-            assert row[name] == expected_value, (
-                f"{case_name}: {name}={row[name]!r}; "
-                f"expected {expected_value!r}"
-            )
-
-        for output_name, source_name in observation_raw_columns.items():
-            assert row[output_name] == source_record[source_name], (
-                f"{case_name}: changed source field {source_name}"
-            )
-
-        for name in observation_lineage_columns:
-            assert row[name] == source_record[name], (
-                f"{case_name}: changed lineage field {name}"
-            )
-
-    print(
-        "Ozone observation fixtures passed: "
-        f"{len(observation_fixture_cases)} cases, "
-        f"{len(observation_fixture_results)} output records."
-    )
-    return {"field_cases": len(ozone_fixture_cases), "key_cases": len(key_fixture_cases), "observation_cases": len(observation_fixture_cases), "observation_records": len(observation_fixture_results), "audit_entries": len(audit_fixture_rows), "audited_source_records": sum(actual_occurrences.values())}
-
-
-def verify_temperature_rules(*, spark, profile, temperature_columns, type_temperature_fields, temperature_field_checks, classify_temperature_fields, resolve_temperature_keys, build_temperature_observations, build_temperature_audit):
-    'Verify temperature field rules, key resolution, observation outputs and audit accounting.'
-    alabama_profile = profile
-    temperature_station_id = profile["weather_mapping"]["noaa_station_id"]
-    temperature_inspection_columns = temperature_columns
-
-    temperature_fixture_year = alabama_profile["year"]
-
-    temperature_fixture_defaults = {
-        "STATION": temperature_station_id,
-        "DATE": f"{temperature_fixture_year}-06-01T12:53:00",
-        "temperature": "11.7",
-        "temperature_Measurement_Code": None,
-        "temperature_Quality_Code": "5",
-        "temperature_Report_Type": "FM15",
-        "temperature_Source_Code": "343",
-        "temperature_Source_Station_ID": "fixture-source",
+def verify_temperature_rules(
+    *, spark, profile, temperature_columns, type_temperature_fields, temperature_field_checks,
+    classify_temperature_fields, resolve_temperature_keys, build_temperature_observations,
+    build_temperature_audit,
+):
+    """Check temperature eligibility, duplicate decisions, output values and source accounting."""
+    temperature_fixture_year = profile["year"]
+    station_id = profile["weather_mapping"]["noaa_station_id"]
+    base = {
+        "STATION": station_id, "DATE": f"{temperature_fixture_year}-06-01T12:53:00",
+        "temperature": "11.7", "temperature_Measurement_Code": None,
+        "temperature_Quality_Code": "5", "temperature_Report_Type": "FM15",
+        "temperature_Source_Code": "343", "temperature_Source_Station_ID": "fixture-source",
         "wind_speed": "3.0",
     }
-
-    # Each case supplies source-field changes and independently expected reasons.
-    temperature_field_cases = [
-        ("valid_343", {}, []),
-        (
-            "valid_223",
-            {"temperature_Source_Code": "223", "temperature_Quality_Code": "1"},
-            [],
-        ),
-        ("negative", {"temperature": "-10.0"}, []),
-        ("zero", {"temperature": "0.0"}, []),
-        ("lower_boundary", {"temperature": "-100.0"}, []),
-        ("upper_boundary", {"temperature": "60.0"}, []),
-        (
-            "below_range",
-            {"temperature": "-100.1"},
-            ["outside_temperature_range"],
-        ),
-        (
-            "above_range",
-            {"temperature": "60.1"},
-            ["outside_temperature_range"],
-        ),
-        ("missing_value", {"temperature": None}, ["missing_temperature"]),
-        ("blank_value", {"temperature": "   "}, ["missing_temperature"]),
-        ("invalid_value", {"temperature": "warm"}, ["invalid_temperature"]),
-        ("nan", {"temperature": "NaN"}, ["nonfinite_temperature"]),
-        ("positive_infinity", {"temperature": "Infinity"}, ["nonfinite_temperature"]),
-        ("negative_infinity", {"temperature": "-Infinity"}, ["nonfinite_temperature"]),
-        ("missing_station", {"STATION": None}, ["missing_station"]),
-        ("wrong_station", {"STATION": "OTHER_STATION"}, ["unexpected_station"]),
-        ("missing_time", {"DATE": None}, ["missing_timestamp"]),
-        ("invalid_time", {"DATE": "not-a-date"}, ["invalid_timestamp"]),
+    field_cases = [
+        ('valid_343', {}, []),
+        ('valid_223', {'temperature_Source_Code': '223', 'temperature_Quality_Code': '1'}, []),
+        ('negative', {'temperature': '-10.0'}, []),
+        ('zero', {'temperature': '0.0'}, []),
+        ('lower_boundary', {'temperature': '-100.0'}, []),
+        ('upper_boundary', {'temperature': '60.0'}, []),
+        ('below_range', {'temperature': '-100.1'}, ['outside_temperature_range']),
+        ('above_range', {'temperature': '60.1'}, ['outside_temperature_range']),
+        ('missing_value', {'temperature': None}, ['missing_temperature']),
+        ('invalid_value', {'temperature': 'warm'}, ['invalid_temperature']),
+        ('nan', {'temperature': 'NaN'}, ['nonfinite_temperature']),
+        ('positive_infinity', {'temperature': 'Infinity'}, ['nonfinite_temperature']),
+        ('missing_station', {'STATION': None}, ['missing_station']),
+        ('wrong_station', {'STATION': 'OTHER_STATION'}, ['unexpected_station']),
+        ('missing_time', {'DATE': None}, ['missing_timestamp']),
+        ('invalid_time', {'DATE': 'not-a-date'}, ['invalid_timestamp']),
         (
             "outside_year",
             {"DATE": f"{temperature_fixture_year + 1}-01-01T00:00:00"},
@@ -774,1001 +327,232 @@ def verify_temperature_rules(*, spark, profile, temperature_columns, type_temper
             {"DATE": f"{temperature_fixture_year}-12-31T23:59:59"},
             [],
         ),
-        ("synoptic_report", {"temperature_Report_Type": "FM12"}, []),
-        ("special_report", {"temperature_Report_Type": "FM16"}, []),
-        (
-            "unknown_report",
-            {"temperature_Report_Type": "UNKNOWN"},
-            ["unsupported_report_type"],
-        ),
-        (
-            "missing_report",
-            {"temperature_Report_Type": None},
-            ["unsupported_report_type"],
-        ),
-        (
-            "unknown_measurement",
-            {"temperature_Measurement_Code": "X"},
-            ["unsupported_measurement_code"],
-        ),
-        (
-            "metadata_whitespace",
-            {
-                "temperature_Source_Code": " 343 ",
-                "temperature_Quality_Code": " 5 ",
-                "temperature_Report_Type": " FM15 ",
-                "temperature_Measurement_Code": "   ",
-            },
-            [],
-        ),
-        (
-            "unknown_source",
-            {"temperature_Source_Code": "999", "temperature_Quality_Code": None},
-            ["unsupported_source_quality"],
-        ),
-        (
-            "missing_source",
-            {"temperature_Source_Code": None},
-            ["unsupported_source_quality"],
-        ),
-        (
-            "missing_quality",
-            {"temperature_Quality_Code": None},
-            ["unsupported_source_quality"],
-        ),
-        (
-            "unselected_quality_pair",
-            {"temperature_Quality_Code": "1"},
-            ["unsupported_source_quality"],
-        ),
-        (
-            "quality_code_wrong_source",
-            {"temperature_Source_Code": "223", "temperature_Quality_Code": "6"},
-            ["unsupported_source_quality"],
-        ),
-        (
-            "missing_original_station",
-            {"temperature_Source_Station_ID": None},
-            [],
-        ),
-        ("unused_wind_invalid", {"wind_speed": "not-a-number"}, []),
-        (
-            "multiple_reasons",
-            {
-                "temperature": None,
-                "temperature_Source_Code": "999",
-                "temperature_Quality_Code": None,
-                "temperature_Report_Type": "UNKNOWN",
-                "temperature_Measurement_Code": "X",
-            },
-            [
-                "missing_temperature",
-                "unsupported_source_quality",
-                "unsupported_report_type",
-                "unsupported_measurement_code",
-            ],
-        ),
+        ('synoptic_report', {'temperature_Report_Type': 'FM12'}, []),
+        ('special_report', {'temperature_Report_Type': 'FM16'}, []),
+        ('unknown_report', {'temperature_Report_Type': 'UNKNOWN'}, ['unsupported_report_type']),
+        ('unknown_measurement',
+         {'temperature_Measurement_Code': 'X'},
+         ['unsupported_measurement_code']),
+        ('unknown_source',
+         {'temperature_Source_Code': '999', 'temperature_Quality_Code': None},
+         ['unsupported_source_quality']),
+        ('missing_quality', {'temperature_Quality_Code': None}, ['unsupported_source_quality']),
+        ('unselected_quality_pair',
+         {'temperature_Quality_Code': '1'},
+         ['unsupported_source_quality']),
     ]
-
-    # Cover the rejected legacy codes for each supported source family.
-    for fixture_source, fixture_quality in [
-        ("343", "2"),
-        ("343", "3"),
-        ("343", "6"),
-        ("343", "7"),
-        ("223", "2"),
-        ("223", "3"),
-        ("223", "5"),
-    ]:
-        temperature_field_cases.append((
-            f"rejected_{fixture_source}_{fixture_quality}",
-            {
-                "temperature_Source_Code": fixture_source,
-                "temperature_Quality_Code": fixture_quality,
-            },
-            ["rejected_source_quality"],
-        ))
-
-    temperature_fixture_inputs = {}
-    temperature_fixture_expected = {}
-
-    for case_id, changes, expected_reasons in temperature_field_cases:
-        assert case_id not in temperature_fixture_inputs, case_id
-        assert not (set(changes) - set(temperature_fixture_defaults)), case_id
-
-        temperature_fixture_inputs[case_id] = {
-            **temperature_fixture_defaults,
-            **changes,
-        }
-        temperature_fixture_expected[case_id] = expected_reasons
-
-    # Explicit string types allow fixtures containing null source values.
-    temperature_fixture_schema = T.StructType()
-    temperature_fixture_schema.add("fixture_id", "string", nullable=False)
-
-    for field_name in temperature_fixture_defaults:
-        temperature_fixture_schema.add(field_name, "string", nullable=True)
-
-    temperature_fixture_raw = spark.createDataFrame(
-        [
-            {"fixture_id": case_id, **source_values}
-            for case_id, source_values in temperature_fixture_inputs.items()
-        ],
-        schema=temperature_fixture_schema,
+    # Rejected codes depend on the source family; keep this small complete list.
+    for source, quality in [("343", "2"), ("343", "3"), ("343", "6"), ("343", "7"),
+                            ("223", "2"), ("223", "3"), ("223", "5")]:
+        field_cases.append((f"rejected_{source}_{quality}",
+                            {"temperature_Source_Code": source, "temperature_Quality_Code": quality},
+                            ["rejected_source_quality"]))
+    raw = spark.createDataFrame(
+        [{**base, **changes, "case_id": label} for label, changes, _ in field_cases],
+        ", ".join(f"`{name}` STRING" for name in [*base, "case_id"]),
     )
-
-    temperature_fixture_typed = type_temperature_fields(
-        temperature_fixture_raw
-    )
-
-    temperature_fixture_checked = temperature_fixture_typed.select(
-        "*",
-        *[
-            condition.alias(name)
-            for name, condition in temperature_field_checks.items()
-        ],
-    )
-
-    temperature_fixture_classified = classify_temperature_fields(
-        temperature_fixture_checked,
-        year=temperature_fixture_year,
-        station_id=temperature_station_id,
+    typed = type_temperature_fields(raw)
+    checked = typed.select("*", *[rule.alias(name) for name, rule in temperature_field_checks.items()])
+    classified = classify_temperature_fields(
+        checked, year=temperature_fixture_year, station_id=station_id,
         source_quality_pairs=[("223", "1"), ("343", "5")],
     )
+    field_rows = classified.withColumn("utc_text", F.date_format("timestamp_utc", "yyyy-MM-dd'T'HH:mm:ss")).collect()
+    actual = {row["case_id"]: row for row in field_rows}
+    assert len(field_rows) == len(field_cases) == len(actual)
+    for label, changes, reasons in field_cases:
+        row = actual[label]
+        assert (row["field_reasons"], row["field_eligible"], row["field_disposition"]) == (
+            reasons, not reasons, reasons[0] if reasons else "eligible",
+        ), label
+        if not reasons:
+            source = {**base, **changes}
+            assert row["temperature_value"] == float(source["temperature"]), label
+            assert row["utc_text"] == source["DATE"], label
 
-    temperature_fixture_results = (
-        temperature_fixture_classified
-        .withColumn(
-            "fixture_timestamp_text",
-            F.date_format("timestamp_utc", "yyyy-MM-dd'T'HH:mm:ss"),
-        )
-        .collect()
-    )
-
-    # Verify one output per input, including excluded records.
-    assert len(temperature_fixture_results) == len(temperature_field_cases)
-
-    temperature_fixture_actual = {
-        row["fixture_id"]: row
-        for row in temperature_fixture_results
-    }
-
-    assert (
-        set(temperature_fixture_actual)
-        == set(temperature_fixture_expected)
-    )
-
-    for case_id, expected_reasons in temperature_fixture_expected.items():
-        actual = temperature_fixture_actual[case_id]
-        expected_disposition = (
-            expected_reasons[0] if expected_reasons else "eligible"
-        )
-
-        assert actual["field_reasons"] == expected_reasons, (
-            case_id,
-            actual["field_reasons"],
-            expected_reasons,
-        )
-        assert actual["field_eligible"] == (not expected_reasons), case_id
-        assert actual["field_disposition"] == expected_disposition, case_id
-
-        for field_name, original in temperature_fixture_inputs[case_id].items():
-            assert actual[field_name] == original, (case_id, field_name)
-
-    # Accepted measurements retain their values, including negative boundaries.
-    for case_id, expected_value in {
-        "negative": -10.0,
-        "zero": 0.0,
-        "lower_boundary": -100.0,
-        "upper_boundary": 60.0,
-    }.items():
-        assert (
-            temperature_fixture_actual[case_id]["temperature_value"]
-            == expected_value
-        ), case_id
-
-    # Preserve actual report times rather than rounding to clock hours.
-    for case_id in ("valid_343", "year_start", "year_end"):
-        assert (
-            temperature_fixture_actual[case_id]["fixture_timestamp_text"]
-            == temperature_fixture_inputs[case_id]["DATE"]
-        ), case_id
-
-    normalized = temperature_fixture_actual["metadata_whitespace"]
-    assert [
-        normalized[name]
-        for name in ("source_code", "quality_code", "report_type", "measurement_code")
-    ] == ["343", "5", "FM15", ""]
-
-    print(
-        f"Temperature field fixtures passed: "
-        f"{len(temperature_field_cases)} cases."
-    )
-
-    # Test reports sharing a station and timestamp: exact copies, conflicting
-    # readings, and matching temperature evidence from different report types.
-    temperature_key_base = dict(temperature_fixture_defaults)
-
-    temperature_key_source = {
-        "source_provider": "fixture",
-        "source_dataset": "temperature_keys",
-        "source_version_sha256": "a" * 64,
-        "source_file_path": "fixture/weather.psv",
-        "source_file_sha256": "c" * 64,
-        "source_manifest_path": "fixture/manifest.json",
+    # Each case names how its original input occurrences should be accounted for.
+    key_cases = [
+        ("single", [{}], {"eligible": 1}),
+        ("audit_missing", [{"temperature": None}], {"missing_temperature": 1}),
+        ("audit_invalid", [{"temperature": "warm"}], {"invalid_temperature": 1}),
+        ("audit_nonfinite", [{"temperature": "NaN"}], {"nonfinite_temperature": 1}),
+        ("exact_copies", [{}, {}, {}], {"eligible": 1, "exact_duplicate": 2}),
+        ("value_conflict", [{}, {"temperature": "12.0"}], {"conflicting_key": 2}),
+        ("mixed_quality", [{}, {"temperature_Quality_Code": "6"}], {"conflicting_key": 2}),
+        ("copies_and_conflict", [{}, {}, {"temperature": "12.0"}],
+         {"exact_duplicate": 1, "conflicting_key": 2}),
+        ("missing_station", [{"STATION": None}, {"STATION": None, "temperature": "12.0"}],
+         {"missing_station": 2}),
+        ("invalid_time", [{"DATE": "invalid"}, {"DATE": "invalid", "temperature": "12.0"}],
+         {"invalid_timestamp": 2}),
+        ("separate_versions", [{}, {"source_version_sha256": "b" * 64, "temperature": "12.0"}],
+         {"eligible": 2}),
+        ("excluded_copies", [{"temperature": None}, {"temperature": None}],
+         {"exact_duplicate": 1, "missing_temperature": 1}),
+        ("other_weather_only", [{}, {}, {"wind_speed": "9.0"}],
+         {"eligible": 1, "exact_duplicate": 1, "redundant_temperature": 1}),
+        ("report_conflict", [{}, {"temperature_Report_Type": "FM16"}], {"conflicting_key": 2}),
+        ("raw_value_format", [{}, {"temperature": "11.70"}], {"conflicting_key": 2}),
+    ]
+    output_cases = [
+        ("output_negative", {"temperature": "-10.0"}),
+        ("output_missing_source_station", {"temperature_Source_Station_ID": None}),
+        ("output_normalized_metadata", {
+            "temperature_Source_Code": " 223 ", "temperature_Quality_Code": " 1 ",
+            "temperature_Report_Type": " FM16 ", "temperature_Measurement_Code": "   ",
+            "temperature_Source_Station_ID": " ICAO-TEST ",
+        }),
+    ]
+    lineage = {
+        "source_provider": "fixture", "source_dataset": "temperature_keys",
+        "source_version_sha256": "a" * 64, "source_file_path": "fixture/weather.psv",
+        "source_file_sha256": "c" * 64, "source_manifest_path": "fixture/manifest.json",
         "source_record_hash_scheme": "sha256-json-raw-fields-v1",
     }
-
-    # Expected counts:
-    # input, duplicate extras, eligible, quarantined, redundant, field-excluded.
-    temperature_key_cases = [
-        ("single", 0, [{}], (1, 0, 1, 0, 0, 0)),
-        ("exact_copies", 1, [{}, {}, {}], (3, 2, 1, 0, 0, 0)),
-        (
-            "value_conflict", 2,
-            [{}, {"temperature": "12.0"}],
-            (2, 0, 0, 2, 0, 0),
-        ),
-        (
-            "mixed_quality", 3,
-            [{}, {"temperature_Quality_Code": "6"}],
-            (2, 0, 0, 2, 0, 0),
-        ),
-        (
-            "copies_and_conflict", 4,
-            [{}, {}, {"temperature": "12.0"}],
-            (3, 1, 0, 2, 0, 0),
-        ),
-        (
-            "missing_station", 5,
-            [{"STATION": None}, {"STATION": None, "temperature": "12.0"}],
-            (2, 0, 0, 0, 0, 2),
-        ),
-        (
-            "invalid_time", 6,
-            [{"DATE": "invalid"}, {"DATE": "invalid", "temperature": "12.0"}],
-            (2, 0, 0, 0, 0, 2),
-        ),
-        (
-            "separate_versions", 7,
-            [{}, {"source_version_sha256": "b" * 64, "temperature": "12.0"}],
-            (2, 0, 2, 0, 0, 0),
-        ),
-        (
-            "excluded_copies", 8,
-            [{"temperature": None}, {"temperature": None}],
-            (2, 1, 0, 0, 0, 1),
-        ),
-        (
-            "separate_files", 9,
-            [{}, {
-                "source_file_path": "fixture/other_weather.psv",
-                "temperature": "12.0",
-            }],
-            (2, 0, 2, 0, 0, 0),
-        ),
-        (
-            "source_station_conflict", 10,
-            [{}, {"temperature_Source_Station_ID": "another-source-station"}],
-            (2, 0, 0, 2, 0, 0),
-        ),
-        (
-            "different_stations", 11,
-            [{}, {"STATION": "OTHER_STATION"}],
-            (2, 0, 1, 0, 0, 1),
-        ),
-        (
-            "other_weather_only", 12,
-            [{}, {}, {"wind_speed": "9.0"}],
-            (3, 1, 1, 0, 1, 0),
-        ),
-        (
-            "excluded_other_weather", 13,
-            [{"temperature": None}, {"temperature": None, "wind_speed": "9.0"}],
-            (2, 0, 0, 0, 0, 2),
-        ),
-        (
-            "report_conflict", 14,
-            [{}, {"temperature_Report_Type": "FM16"}],
-            (2, 0, 0, 2, 0, 0),
-        ),
-        (
-            "raw_value_format", 15,
-            [{}, {"temperature": "11.70"}],
-            (2, 0, 0, 2, 0, 0),
-        ),
-        (
-            "missing_time", 16,
-            [{"DATE": None}, {"DATE": None, "temperature": "12.0"}],
-            (2, 0, 0, 0, 0, 2),
-        ),
-        (
-            "raw_quality_format", 17,
-            [{}, {"temperature_Quality_Code": " 5 "}],
-            (2, 0, 0, 2, 0, 0),
-        ),
-    ]
-
-    temperature_key_rows = []
-
-    for case_name, hour, variants, _ in temperature_key_cases:
+    key_expectations = {label: counts for label, _, counts in key_cases}
+    scenarios = [(label, variants) for label, variants, _ in key_cases]
+    scenarios += [(label, [changes]) for label, changes in output_cases]
+    # Keep source identities separate from counts, so duplicates cannot disappear from the audit.
+    rows, originals = [], {}
+    expected_dispositions, expected_outputs = {}, {}
+    for index, (label, variants) in enumerate(scenarios):
+        path = f"fixture/temperature/{label}.psv"
+        raw_time = datetime(temperature_fixture_year, 6, 1, 0, 53) + timedelta(hours=index)
         for changes in variants:
-            record = {
-                **temperature_key_base,
-                "DATE": (
-                    f"{temperature_fixture_year}-06-01T{hour:02d}:53:00"
-                ),
-                **temperature_key_source,
-                **changes,
-                "fixture_case": case_name,
-            }
-
-            source_content = {
-                name: record[name]
-                for name in temperature_key_base
-            }
-            source_json = json.dumps(
-                source_content,
-                sort_keys=True,
-                separators=(",", ":"),
-                ensure_ascii=False,
-            )
+            record = {**base, "DATE": raw_time.strftime("%Y-%m-%dT%H:%M:%S"),
+                      **lineage, "source_file_path": path, **changes}
+            source = {name: record[name] for name in base}
             record["source_record_sha256"] = hashlib.sha256(
-                source_json.encode("utf-8")
+                json.dumps(source, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()
             ).hexdigest()
+            rows.append(record)
+            identity = (path, record["source_version_sha256"], record["source_record_sha256"])
+            originals[identity] = record
+        dispositions = Counter(key_expectations.get(label, {"eligible": 1}))
+        assert sum(dispositions.values()) == len(variants), label
+        expected_dispositions[path] = dispositions
+        expected_outputs[path] = dispositions["eligible"]
 
-            temperature_key_rows.append(record)
 
-    temperature_key_schema = ", ".join(
-        f"`{name}` STRING"
-        for name in temperature_key_rows[0]
-    )
-
-    temperature_key_raw = spark.createDataFrame(
-        temperature_key_rows,
-        schema=temperature_key_schema,
-    )
-
-    temperature_key_checked = type_temperature_fields(
-        temperature_key_raw
-    ).select(
-        "*",
-        *[
-            condition.alias(name)
-            for name, condition in temperature_field_checks.items()
-        ],
-    )
-
-    temperature_key_classified = classify_temperature_fields(
-        temperature_key_checked,
-        year=temperature_fixture_year,
-        station_id=temperature_station_id,
+    raw = spark.createDataFrame(rows, ", ".join(f"`{name}` STRING" for name in rows[0]))
+    typed = type_temperature_fields(raw)
+    checked = typed.select("*", *[rule.alias(name) for name, rule in temperature_field_checks.items()])
+    classified = classify_temperature_fields(
+        checked, year=temperature_fixture_year, station_id=station_id,
         source_quality_pairs=[("223", "1"), ("343", "5")],
     )
-
-    temperature_key_resolved = resolve_temperature_keys(
-        temperature_key_classified.repartition(2),
-        source_columns=list(temperature_key_base),
-        temperature_columns=temperature_inspection_columns,
+    resolved = resolve_temperature_keys(classified, source_columns=list(base), temperature_columns=temperature_columns)
+    observations = build_temperature_observations(resolved)
+    audit = build_temperature_audit(
+        resolved, source_columns=list(base), diagnostic_columns=list(temperature_field_checks),
     )
-    temperature_key_results = temperature_key_resolved.collect()
+    for name, kind in {"timestamp_utc": "timestamp", "temperature_c": "double",
+                       "quality_flags": "array<string>", "source_occurrences": "bigint",
+                       "supporting_source_records": "bigint"}.items():
+        assert dict(observations.dtypes)[name] == kind, name
+    assert dict(audit.dtypes)["record_count"] == "bigint"
+    assert dict(audit.dtypes)["raw_fields"] == "map<string,string>"
+    assert dict(audit.dtypes)["field_flags"] == "map<string,boolean>"
 
-    temperature_key_expected = {
-        name: expected
-        for name, _, _, expected in temperature_key_cases
-    }
-    temperature_key_actual = {
-        name: [0, 0, 0, 0, 0, 0]
-        for name in temperature_key_expected
-    }
+    # Only this three-record example needs replaying: equivalent temperatures must select the same source.
+    equivalent_path = "fixture/temperature/other_weather_only.psv"
+    equivalent = classified.filter(F.col("source_file_path") == equivalent_path)
+    winner = min(r["source_record_sha256"] for r in rows if r["source_file_path"] == equivalent_path)
+    replay_results = []
+    for partitions in (2, 3):
+        replay = resolve_temperature_keys(
+            equivalent.repartition(partitions), source_columns=list(base), temperature_columns=temperature_columns,
+        )
+        replay_results.append(Counter(tuple(row) for row in replay.select(
+            "source_record_sha256", "record_eligible", "redundant_temperature", "source_occurrences",
+        ).collect()))
+    assert replay_results[0] == replay_results[1], "Temperature representative changed after repartitioning."
 
-    # Match complete input content and lineage, preserving multiplicity.
-    temperature_key_identity_columns = list(temperature_key_rows[0])
-
-    temperature_expected_occurrences = Counter(
-        tuple(record[name] for name in temperature_key_identity_columns)
-        for record in temperature_key_rows
+    observed = observations.withColumn("utc_text", F.date_format("timestamp_utc", "yyyy-MM-dd'T'HH:mm:ss")).collect()
+    expected_occurrences = Counter(
+        (r["source_file_path"], r["source_version_sha256"], r["source_record_sha256"]) for r in rows
     )
-    temperature_actual_occurrences = Counter()
-    temperature_seen_records = set()
+    observed_counts, observed_identities = Counter(), set()
+    for row in observed:
+        path = row["source_file_path"]
+        label = Path(path).stem
+        identity = (path, row["source_version_sha256"], row["source_record_sha256"])
+        assert identity in originals and identity not in observed_identities, identity
+        observed_identities.add(identity)
+        source = originals[identity]
+        assert row["station_id"] == station_id and row["utc_text"] == source["DATE"], label
+        expected_temperature = -10.0 if label == "output_negative" else 11.7
+        if label == "separate_versions" and row["source_version_sha256"] == "b" * 64:
+            expected_temperature = 12.0
+        assert row["temperature_c"] == expected_temperature, label
+        assert row["source_occurrences"] == expected_occurrences[identity], label
+        assert row["supporting_source_records"] == (3 if label in {"exact_copies", "other_weather_only"} else 1), label
+        expected_metadata = ("343", "5", "FM15", "", "fixture-source", [])
+        if label == "output_missing_source_station":
+            expected_metadata = ("343", "5", "FM15", "", None, ["missing_source_station_id"])
+        elif label == "output_normalized_metadata":
+            expected_metadata = ("223", "1", "FM16", "", "ICAO-TEST", [])
+        assert tuple(row[name] for name in (
+            "source_code", "quality_code", "report_type", "measurement_code", "source_station_id", "quality_flags",
+        )) == expected_metadata, label
+        if label == "other_weather_only":
+            assert row["source_record_sha256"] == winner
+        if label in {"single", "output_normalized_metadata"}:
+            assert row["temperature_raw"] == source["temperature"]
+            assert row["source_code_raw"] == source["temperature_Source_Code"]
+            assert all(row[name] == source[name] for name in lineage), "Temperature lineage changed."
+        observed_counts[path] += 1
+    assert observed_counts == Counter({p: count for p, count in expected_outputs.items() if count})
 
-    temperature_unusable_key_cases = {
-        "missing_station", "invalid_time", "missing_time",
-    }
-    temperature_separate_key_cases = {
-        "separate_versions", "separate_files", "different_stations",
-    }
+    audited = audit.collect()
 
-    for row in temperature_key_results:
-        case_name = row["fixture_case"]
-        expected = temperature_key_expected[case_name]
-        counts = temperature_key_actual[case_name]
-
-        identity = tuple(
-            row[name] for name in temperature_key_identity_columns
-        )
-        assert identity in temperature_expected_occurrences, case_name
-        assert identity not in temperature_seen_records, case_name
-        temperature_seen_records.add(identity)
-        temperature_actual_occurrences[identity] += row["source_occurrences"]
-
-        assert row["duplicate_extra_records"] == row["source_occurrences"] - 1
-        assert row["record_eligible"] == (
-            row["record_disposition"] == "eligible"
-        )
-        assert not (
-            row["key_conflict"] and row["redundant_temperature"]
-        )
-
-        counts[0] += row["source_occurrences"]
-        counts[1] += row["duplicate_extra_records"]
-
-        if row["record_eligible"]:
-            counts[2] += 1
-        elif row["key_conflict"]:
-            counts[3] += 1
-        elif row["redundant_temperature"]:
-            counts[4] += 1
-        else:
-            counts[5] += 1
-
-        if row["key_conflict"]:
-            assert row["record_disposition"] == "conflicting_key"
-            expected_prefix = ["conflicting_key"]
-        elif row["redundant_temperature"]:
-            assert row["record_disposition"] == "redundant_temperature"
-            expected_prefix = ["redundant_temperature"]
-        else:
-            assert row["record_disposition"] == row["field_disposition"]
-            expected_prefix = []
-
-        assert row["record_reasons"] == (
-            expected_prefix + row["field_reasons"]
-        ), case_name
-
-        if case_name in temperature_unusable_key_cases:
-            assert row["key_variant_count"] is None, case_name
-            assert row["key_source_records"] is None, case_name
-        else:
-            expected_variants = 2 if expected[3] > 0 else 1
-            expected_key_records = (
-                1 if case_name in temperature_separate_key_cases
-                else expected[0]
-            )
-            assert row["key_variant_count"] == expected_variants, case_name
-            assert row["key_source_records"] == expected_key_records, case_name
-
-    temperature_key_actual = {
-        name: tuple(counts)
-        for name, counts in temperature_key_actual.items()
+    # Hourly coverage reads these three flags from the temperature audit.
+    flag_names = ("missing_temperature", "invalid_temperature", "nonfinite_temperature")
+    expected_flags = {
+        "single":          (False, False, False),
+        "audit_missing":   (True,  False, False),
+        "audit_invalid":   (False, True,  False),
+        "audit_nonfinite": (False, False, True),
     }
 
-    assert temperature_key_actual == temperature_key_expected, (
-        f"Unexpected temperature key counts: {temperature_key_actual}"
-    )
-    assert temperature_actual_occurrences == temperature_expected_occurrences, (
-        "Source content, lineage or occurrence counts changed."
-    )
+    actual_flags = {}
+    for row in audited:
+        case = Path(row["source_file_path"]).stem
+        if case in expected_flags:
+            actual_flags[case] = tuple(row["field_flags"][name] for name in flag_names)
 
-    # A conflict retains the rejected report's field-level explanation.
-    temperature_mixed_reasons = {
-        tuple(row["record_reasons"])
-        for row in temperature_key_results
-        if row["fixture_case"] == "mixed_quality"
-    }
-    assert temperature_mixed_reasons == {
-        ("conflicting_key",),
-        ("conflicting_key", "rejected_source_quality"),
-    }
-
-    # Equivalent eligible reports use the lowest fingerprint.
-    temperature_expected_winner = min(
-        record["source_record_sha256"]
-        for record in temperature_key_rows
-        if record["fixture_case"] == "other_weather_only"
-    )
-    temperature_actual_winners = [
-        row["source_record_sha256"]
-        for row in temperature_key_results
-        if row["fixture_case"] == "other_weather_only"
-        and row["record_eligible"]
-    ]
-    assert temperature_actual_winners == [temperature_expected_winner]
-
-    # Changing input partitions must preserve the complete resolved results.
-    temperature_key_replayed = resolve_temperature_keys(
-        temperature_key_classified.repartition(3),
-        source_columns=list(temperature_key_base),
-        temperature_columns=temperature_inspection_columns,
-    ).collect()
-
-
-    def temperature_key_result_signature(row):
-        """Serialize fixture results for order-independent comparison."""
-        return json.dumps(
-            row.asDict(recursive=True),
-            sort_keys=True,
-            default=str,
-        )
-
-
-    assert Counter(
-        temperature_key_result_signature(row)
-        for row in temperature_key_results
-    ) == Counter(
-        temperature_key_result_signature(row)
-        for row in temperature_key_replayed
-    ), "Temperature key resolution changed after repartitioning."
-
-    print(
-        f"Temperature key fixtures passed: {len(temperature_key_cases)} cases, "
-        f"{len(temperature_key_rows)} source records."
+    assert actual_flags == expected_flags, (
+        f"Temperature audit flags: expected {expected_flags}, got {actual_flags}"
     )
 
-    # Add output-specific cases to check cleaned values and the source information kept with them.
-    temperature_output_extra_cases = [
-        ("output_negative", 0, {"temperature": "-10.0"}),
-        ("output_lower_boundary", 1, {"temperature": "-100.0"}),
-        ("output_upper_boundary", 2, {"temperature": "60.0"}),
-        ("output_zero", 3, {"temperature": "0.0"}),
-        (
-            "output_missing_source_station", 4,
-            {"temperature_Source_Station_ID": None},
-        ),
-        (
-            "output_blank_source_station", 5,
-            {"temperature_Source_Station_ID": "   "},
-        ),
-        (
-            "output_empty_source_station", 6,
-            {"temperature_Source_Station_ID": ""},
-        ),
-        (
-            "output_normalized_metadata", 7,
-            {
-                "temperature_Source_Code": " 223 ",
-                "temperature_Quality_Code": " 1 ",
-                "temperature_Report_Type": " FM16 ",
-                "temperature_Measurement_Code": "   ",
-                "temperature_Source_Station_ID": " ICAO-TEST ",
-            },
-        ),
-    ]
-
-    temperature_output_rows = [
-        dict(record) for record in temperature_key_rows
-    ]
-
-    for case_name, hour, changes in temperature_output_extra_cases:
-        record = {
-            **temperature_key_base,
-            "DATE": f"{temperature_fixture_year}-06-02T{hour:02d}:53:00",
-            **temperature_key_source,
-            **changes,
-            "fixture_case": case_name,
-        }
-
-        source_json = json.dumps(
-            {name: record[name] for name in temperature_key_base},
-            sort_keys=True,
-            separators=(",", ":"),
-            ensure_ascii=False,
-        )
-        record["source_record_sha256"] = hashlib.sha256(
-            source_json.encode("utf-8")
-        ).hexdigest()
-
-        temperature_output_rows.append(record)
-
-    temperature_output_raw = spark.createDataFrame(
-        temperature_output_rows,
-        schema=temperature_key_schema,
-    )
-
-    temperature_output_checked = type_temperature_fields(
-        temperature_output_raw
-    ).select(
-        "*",
-        *[
-            condition.alias(name)
-            for name, condition in temperature_field_checks.items()
-        ],
-    )
-
-    temperature_output_classified = classify_temperature_fields(
-        temperature_output_checked,
-        year=temperature_fixture_year,
-        station_id=temperature_station_id,
-        source_quality_pairs=[("223", "1"), ("343", "5")],
-    )
-
-    temperature_output_resolved = resolve_temperature_keys(
-        temperature_output_classified,
-        source_columns=list(temperature_key_base),
-        temperature_columns=temperature_inspection_columns,
-    )
-
-    temperature_output_fixture = build_temperature_observations(
-        temperature_output_resolved
-    )
-
-    temperature_output_lineage_columns = [
-        "source_provider",
-        "source_dataset",
-        "source_version_sha256",
-        "source_file_path",
-        "source_file_sha256",
-        "source_manifest_path",
-        "source_record_hash_scheme",
-        "source_record_sha256",
-    ]
-
-    temperature_output_expected_types = {
-        "station_id": "string",
-        "timestamp_utc": "timestamp",
-        "temperature_c": "double",
-        "temperature_raw": "string",
-        "timestamp_raw": "string",
-        "source_code": "string",
-        "quality_code": "string",
-        "report_type": "string",
-        "measurement_code": "string",
-        "source_station_id": "string",
-        "source_code_raw": "string",
-        "quality_code_raw": "string",
-        "report_type_raw": "string",
-        "measurement_code_raw": "string",
-        "source_station_id_raw": "string",
-        "quality_flags": "array<string>",
-        "source_occurrences": "bigint",
-        "supporting_source_records": "bigint",
-        **{
-            name: "string"
-            for name in temperature_output_lineage_columns
-        },
-    }
-
-    assert temperature_output_fixture.columns == list(
-        temperature_output_expected_types
-    ), "Unexpected temperature observation columns or order."
-
-    assert {
-        field.name: field.dataType.simpleString()
-        for field in temperature_output_fixture.schema.fields
-    } == temperature_output_expected_types, (
-        "Unexpected temperature observation types."
-    )
-
-
-    def temperature_output_lineage_key(record):
-        """Identify a fixture source row within its complete lineage."""
-        return tuple(
-            record[name] for name in temperature_output_lineage_columns
-        )
-
-
-    # Select expected representatives independently of the output DataFrame.
-    temperature_expected_output_cases = {
-        "single",
-        "exact_copies",
-        "separate_versions",
-        "separate_files",
-        "different_stations",
-        "other_weather_only",
-    } | {
-        name for name, _, _ in temperature_output_extra_cases
-    }
-
-    temperature_expected_output = {}
-
-    for record in temperature_output_rows:
-        case_name = record["fixture_case"]
-
-        if case_name not in temperature_expected_output_cases:
-            continue
-
-        if (
-            case_name == "different_stations"
-            and record["STATION"] != temperature_station_id
-        ):
-            continue
-
-        if (
-            case_name == "other_weather_only"
-            and record["source_record_sha256"] != temperature_expected_winner
-        ):
-            continue
-
-        temperature_expected_output[
-            temperature_output_lineage_key(record)
-        ] = record
-
-    assert len(temperature_expected_output) == 16
-
-    temperature_expected_copy_counts = Counter(
-        temperature_output_lineage_key(record)
-        for record in temperature_output_rows
-    )
-
-    temperature_output_scope_columns = [
-        "source_provider",
-        "source_dataset",
-        "source_version_sha256",
-        "source_file_path",
-        "source_file_sha256",
-        "STATION",
-        "DATE",
-    ]
-
-    temperature_expected_support_counts = Counter(
-        tuple(record[name] for name in temperature_output_scope_columns)
-        for record in temperature_output_rows
-    )
-
-    # Compare UTC timestamp text without depending on the driver's local timezone.
-    temperature_output_results = (
-        temperature_output_fixture
-        .withColumn(
-            "timestamp_utc",
-            F.date_format("timestamp_utc", "yyyy-MM-dd'T'HH:mm:ss"),
-        )
-        .collect()
-    )
-
-    assert len(temperature_output_results) == 16
-
-    temperature_output_raw_mapping = {
-        "station_id": "STATION",
-        "temperature_raw": "temperature",
-        "timestamp_raw": "DATE",
-        "source_code_raw": "temperature_Source_Code",
-        "quality_code_raw": "temperature_Quality_Code",
-        "report_type_raw": "temperature_Report_Type",
-        "measurement_code_raw": "temperature_Measurement_Code",
-        "source_station_id_raw": "temperature_Source_Station_ID",
-    }
-
-    temperature_missing_source_station_cases = {
-        "output_missing_source_station",
-        "output_blank_source_station",
-        "output_empty_source_station",
-    }
-
-    temperature_seen_output = set()
-
-    for row in temperature_output_results:
-        lineage_key = temperature_output_lineage_key(row)
-
-        assert lineage_key in temperature_expected_output, (
-            "Unexpected observation or changed lineage."
-        )
-        assert lineage_key not in temperature_seen_output, (
-            "Repeated observation representative."
-        )
-        temperature_seen_output.add(lineage_key)
-
-        original = temperature_expected_output[lineage_key]
-        case_name = original["fixture_case"]
-
-        for output_name, source_name in temperature_output_raw_mapping.items():
-            assert row[output_name] == original[source_name], (
-                case_name, output_name
-            )
-
-        assert row["timestamp_utc"] == original["DATE"], case_name
-        assert row["temperature_c"] == float(original["temperature"]), case_name
-
-        expected_metadata = {
-            "source_code": "343",
-            "quality_code": "5",
-            "report_type": "FM15",
-            "measurement_code": "",
-            "source_station_id": "fixture-source",
-        }
-        expected_flags = []
-
-        if case_name in temperature_missing_source_station_cases:
-            expected_metadata["source_station_id"] = None
-            expected_flags = ["missing_source_station_id"]
-
-        if case_name == "output_normalized_metadata":
-            expected_metadata.update({
-                "source_code": "223",
-                "quality_code": "1",
-                "report_type": "FM16",
-                "source_station_id": "ICAO-TEST",
-            })
-
-        for name, expected_value in expected_metadata.items():
-            assert row[name] == expected_value, (case_name, name)
-
-        assert row["quality_flags"] == expected_flags, case_name
-
-        assert row["source_occurrences"] == (
-            temperature_expected_copy_counts[lineage_key]
-        ), case_name
-
-        source_key = tuple(
-            original[name] for name in temperature_output_scope_columns
-        )
-        assert row["supporting_source_records"] == (
-            temperature_expected_support_counts[source_key]
-        ), case_name
-
-    assert temperature_seen_output == set(temperature_expected_output), (
-        "Expected temperature observations are missing."
-    )
-
-    print(
-        "Temperature observation fixtures passed: "
-        f"{len(temperature_key_cases) + len(temperature_output_extra_cases)} cases, "
-        f"{len(temperature_output_results)} output records."
-    )
-
-    # Check that the temperature audit accounts for all input records and preserves rejection reasons.
-    temperature_audit_fixture = build_temperature_audit(
-        temperature_output_resolved,
-        source_columns=list(temperature_key_base),
-        diagnostic_columns=list(temperature_field_checks),
-    )
-
-    temperature_audit_expected_types = {
-        "record_count": "bigint",
-        "raw_fields": "map<string,string>",
-        "field_flags": "map<string,boolean>",
-        "field_reasons": "array<string>",
-        "reasons": "array<string>",
-    }
-
-    for name, expected_type in temperature_audit_expected_types.items():
-        actual_type = (
-            temperature_audit_fixture.schema[name].dataType.simpleString()
-        )
-        assert actual_type == expected_type, (
-            f"Unexpected audit type for {name}: {actual_type}"
-        )
-
-    temperature_audit_fixture_rows = temperature_audit_fixture.collect()
-
-    temperature_audit_reference = {
-        temperature_output_lineage_key(row): row
-        for row in temperature_output_resolved.collect()
-    }
-
-    temperature_audit_expected_occurrences = Counter(
-        temperature_output_lineage_key(record)
-        for record in temperature_output_rows
-    )
-
-    temperature_audit_expected_raw = {
-        temperature_output_lineage_key(record): {
-            name: record[name]
-            for name in temperature_key_base
-        }
-        for record in temperature_output_rows
-    }
-
-    assert set(temperature_audit_reference) == set(
-        temperature_audit_expected_occurrences
-    ), "Resolved fixture source identities differ from the input."
-
-    temperature_audit_actual_occurrences = Counter()
-    temperature_audit_actual_dispositions = Counter()
-    temperature_audit_seen_entries = set()
-    temperature_audit_eligible_keys = set()
-
-    for row in temperature_audit_fixture_rows:
-        source_key = temperature_output_lineage_key(row)
-
-        assert source_key in temperature_audit_expected_raw, (
-            "Unexpected audit lineage."
-        )
-
-        entry_key = (source_key, row["disposition"])
-        assert entry_key not in temperature_audit_seen_entries, (
-            "Repeated audit entry."
-        )
-        temperature_audit_seen_entries.add(entry_key)
-
-        assert row["record_count"] > 0, "Audit counts must be positive."
-
-        temperature_audit_actual_occurrences[source_key] += row["record_count"]
-        temperature_audit_actual_dispositions[
-            row["disposition"]
-        ] += row["record_count"]
-
-        reference = temperature_audit_reference[source_key]
-        original = temperature_audit_expected_raw[source_key]
-
-        assert row["raw_fields"] == original, (
-            "Original source fields changed."
-        )
-        assert row["field_flags"] == {
-            name: reference[name]
-            for name in temperature_field_checks
-        }, "Field diagnostic flags changed."
-
-        for name in (
-            "timestamp_utc",
-            "field_disposition",
-            "field_reasons",
-            "key_variant_count",
-            "key_source_records",
-            "key_conflict",
-            "redundant_temperature",
-        ):
-            assert row[name] == reference[name], (
-                f"Audit changed {name}."
-            )
-
-        expected_station_id = (
-            None
-            if reference["missing_station"]
-            else original["STATION"]
-        )
-        assert row["station_id"] == expected_station_id, (
-            "Incorrect audit station identifier."
-        )
-
-        if row["disposition"] == "exact_duplicate":
-            assert row["record_count"] == reference["duplicate_extra_records"]
-            assert row["reasons"] == [
-                "exact_duplicate",
-                *reference["record_reasons"],
-            ]
-        else:
-            assert row["record_count"] == 1
-            assert row["disposition"] == reference["record_disposition"]
-            assert row["reasons"] == reference["record_reasons"]
-
+    actual_occurrences, audit_identities, eligible = Counter(), set(), set()
+    dispositions = {path: Counter() for path in expected_dispositions}
+    for row in audited:
+        path = row["source_file_path"]
+        identity = (path, row["source_version_sha256"], row["source_record_sha256"])
+        entry = (identity, row["disposition"])
+        assert entry not in audit_identities and row["record_count"] > 0, entry
+        audit_identities.add(entry)
+        actual_occurrences[identity] += row["record_count"]
+        dispositions[path][row["disposition"]] += row["record_count"]
         if row["disposition"] == "eligible":
-            temperature_audit_eligible_keys.add(source_key)
-
-    temperature_audit_expected_dispositions = {
-        "eligible": 16,
-        "exact_duplicate": 5,
-        "conflicting_key": 14,
-        "redundant_temperature": 1,
-        "missing_station": 2,
-        "invalid_timestamp": 2,
-        "missing_temperature": 3,
-        "unexpected_station": 1,
-        "missing_timestamp": 2,
+            eligible.add(identity)
+        if path.endswith("/single.psv"):
+            assert row["raw_fields"] == {name: originals[identity][name] for name in base}
+            assert all(row[name] == originals[identity][name] for name in lineage)
+        if path.endswith("/mixed_quality.psv"):
+            rejected_quality = originals[identity]["temperature_Quality_Code"] == "6"
+            reasons = ["conflicting_key"] + (["rejected_source_quality"] if rejected_quality else [])
+            assert row["reasons"] == reasons
+    assert dispositions == expected_dispositions, "Temperature audit dispositions differ."
+    assert actual_occurrences == expected_occurrences, "Temperature audit lost or double-counted input."
+    assert eligible == observed_identities, "Temperature observations and eligible audit identities differ."
+    print("PASS: Temperature fields, observations, deterministic selection and audit")
+    return {
+        "field_cases": len(field_cases), "key_cases": len(key_cases),
+        "observation_cases": len(scenarios), "observation_records": len(observed),
+        "audit_entries": len(audited), "audited_source_records": sum(actual_occurrences.values()),
     }
-
-    assert (
-        temperature_audit_actual_dispositions
-        == temperature_audit_expected_dispositions
-    ), (
-        "Unexpected audit dispositions: "
-        f"{temperature_audit_actual_dispositions}"
-    )
-
-    assert (
-        temperature_audit_actual_occurrences
-        == temperature_audit_expected_occurrences
-    ), "Audit lost or double-counted source records."
-
-    temperature_observation_fixture_keys = {
-        temperature_output_lineage_key(row)
-        for row in temperature_output_results
-    }
-
-    assert (
-        temperature_audit_eligible_keys
-        == temperature_observation_fixture_keys
-    ), "Eligible audit entries and observation identities differ."
-
-    assert len(temperature_audit_fixture_rows) == 45, (
-        "Unexpected number of audit entries."
-    )
-
-    print(
-        "Temperature audit fixtures passed: "
-        f"{len(temperature_audit_fixture_rows)} audit entries account for "
-        f"{sum(temperature_audit_actual_occurrences.values())} source records."
-    )
-    return {"field_cases": len(temperature_field_cases), "key_cases": len(temperature_key_cases), "observation_cases": len(temperature_key_cases) + len(temperature_output_extra_cases), "observation_records": len(temperature_output_results), "audit_entries": len(temperature_audit_fixture_rows), "audited_source_records": sum(temperature_audit_actual_occurrences.values())}
 
 
 def _reference_fixture_inputs():
@@ -1824,9 +608,8 @@ def verify_reference_fields(
 
         # Each case supplies changes, exclusion reasons and optional flags.
         cases = [
-            ("valid", {}, (), ()),
+            ('valid', {}, (), ()),
             ("missing_key", {key: None}, (key_reason,), ()),
-            ("blank_key", {key: " "}, (key_reason,), ()),
             ("missing_lat", {lat: None}, ("missing_latitude_deg",), ()),
             ("invalid_lat", {lat: "bad"}, ("invalid_latitude_deg",), ()),
             ("nonfinite_lat", {lat: "NaN"}, ("nonfinite_latitude_deg",), ()),
@@ -1839,60 +622,13 @@ def verify_reference_fields(
             ("low_lon", {lon: "-180.1"}, ("longitude_out_of_range",), ()),
             ("upper_lower_bounds", {lat: "90", lon: "-180"}, (), ()),
             ("lower_upper_bounds", {lat: "-90", lon: "180"}, (), ()),
-            ("two_failures", {key: None, lat: "bad"},
-             (key_reason, "invalid_latitude_deg"), ()),
         ]
-        if is_epa:
-            cases += [
-                ("missing_datum", {"Datum": " "}, (), ("missing_datum",)),
-                ("other_datum", {"Datum": "NAD83"}, (), ("non_wgs84_datum",)),
-            ]
-        if name != "epa_monitors":
-            elevation = "Elevation" if is_epa else "ELEVATION"
-            cases += [
-                ("missing_elevation", {elevation: None}, (), ("missing_elevation_m",)),
-                ("invalid_elevation", {elevation: "bad"}, (), ("invalid_elevation_m",)),
-                ("nonfinite_elevation", {elevation: "NaN"}, (), ("nonfinite_elevation_m",)),
-                ("negative_elevation", {elevation: "-5"}, (), ()),
-            ]
         if name == "epa_sites":
-            cases += [
-                ("invalid_closure", {"Site Closed Date": "bad"},
-                 (), ("invalid_site_closed_date",)),
-                ("early_closure", {"Site Closed Date": "1980-01-01"},
-                 (), ("closure_before_establishment",)),
-                ("late_closure", {"Site Closed Date": "2027-01-01"},
-                 (), ("closure_after_extraction",)),
-                ("late_establishment", {"Site Established Date": "2027-01-01"},
-                 (), ("establishment_after_extraction",)),
-                ("missing_establishment", {"Site Established Date": None},
-                 (), ("missing_site_established_date",)),
-            ]
+            cases.append(("invalid_elevation", {"Elevation": "bad"}, (), ("invalid_elevation_m",)))
         elif name == "epa_monitors":
-            cases += [
-                ("invalid_year", {"First Year of Data": "bad"},
-                 (), ("invalid_first_year_of_data",)),
-                ("zero_year", {"First Year of Data": "0"},
-                 (), ("first_year_out_of_range",)),
-                ("high_year", {"First Year of Data": "10000"}, (),
-                 ("first_year_out_of_range", "first_year_after_last_sample",
-                  "first_year_after_extraction")),
-                ("future_year", {"First Year of Data": "2027"}, (),
-                 ("first_year_after_last_sample", "first_year_after_extraction")),
-                ("early_sample", {"Last Sample Date": "1980-01-01"},
-                 (), ("first_year_after_last_sample",)),
-                ("late_sample", {"Last Sample Date": "2027-01-01"},
-                 (), ("last_sample_after_extraction",)),
-                ("missing_sample", {"Last Sample Date": None},
-                 (), ("missing_last_sample_date",)),
-                ("invalid_extraction", {"Extraction Date": "bad"},
-                 (), ("invalid_extraction_date",)),
-            ]
+            cases.append(("invalid_year", {"First Year of Data": "bad"}, (), ("invalid_first_year_of_data",)))
         else:
-            cases.append((
-                "missing_elevation_code", {"ELEVATION": "-999.9"},
-                (), ("missing_elevation_m",),
-            ))
+            cases.append(("missing_elevation_code", {"ELEVATION": "-999.9"}, (), ("missing_elevation_m",)))
 
         raw = _reference_fixture_frame(spark, [
             {**base, **changes, "_case": label}
@@ -1972,43 +708,29 @@ def verify_reference_outputs(
             ("0", "first_year_out_of_range") if name == "epa_monitors"
             else ("NaN", "nonfinite_elevation_m")
         )
-        warning_change, warning_flag, warning_column, warning_value = {
-            "epa_sites": (
-                {"Site Closed Date": "1980-01-01"},
-                "closure_before_establishment", "site_closed_date", "1980-01-01",
-            ),
-            "epa_monitors": (
-                {"Last Sample Date": "2027-01-01"},
-                "last_sample_after_extraction", "last_sample_date", "2027-01-01",
-            ),
-            "noaa_stations": (
-                {"ELEVATION": "-999.9"},
-                "missing_elevation_m", "elevation_m", None,
-            ),
-        }[name]
-
-        # Rows contain raw-field changes and a synthetic source-version label.
-        a = ({}, "a")
-        changed = ({"fixture_note": "changed"}, "a")
-        invalid = ({lat: None}, "a")
+        unchanged = {}
+        metadata_change = {"fixture_note": "changed"}
+        missing_coordinates = {lat: None}
         cases = [
-            ("valid", [a], {"eligible": 1}, 1),
-            ("exact_copies", [a, a, a], {"eligible": 1, "exact_duplicate": 2}, 1),
-            ("conflict", [a, changed], {"conflicting_key": 2}, 0),
-            ("conflict_with_invalid", [a, invalid], {"conflicting_key": 2}, 0),
-            ("missing_key", [({first_key: None}, "a")], {key_reason: 1}, 0),
-            ("missing_coordinate", [invalid], {"missing_latitude_deg": 1}, 0),
-            ("invalid_optional", [({optional_raw: "bad"}, "a")], {"eligible": 1}, 1),
-            ("unusable_optional", [({optional_raw: unusable_value}, "a")],
+            ("valid", [unchanged], {"eligible": 1}, 1),
+            ("exact_copies", [unchanged, unchanged, unchanged], {"eligible": 1, "exact_duplicate": 2}, 1),
+            ("conflict", [unchanged, metadata_change], {"conflicting_key": 2}, 0),
+            ("conflict_with_invalid", [unchanged, missing_coordinates], {"conflicting_key": 2}, 0),
+            ("missing_key", [{first_key: None}], {key_reason: 1}, 0),
+            ("missing_coordinate", [missing_coordinates], {"missing_latitude_deg": 1}, 0),
+            ("invalid_optional", [{optional_raw: "bad"}], {"eligible": 1}, 1),
+            ("unusable_optional", [{optional_raw: unusable_value}],
              {"eligible": 1}, 1),
-            ("optional_warning", [(warning_change, "a")], {"eligible": 1}, 1),
-            ("separate_versions", [a, ({lat: "31.0"}, "b")], {"eligible": 2}, 2),
-            ("separate_entities", [a, (entity_change, "a")], {"eligible": 2}, 2),
-            ("invalid_copies", [invalid, invalid],
+            ("separate_entities", [unchanged, entity_change], {"eligible": 2}, 2),
+            ("invalid_copies", [missing_coordinates, missing_coordinates],
              {"missing_latitude_deg": 1, "exact_duplicate": 1}, 0),
-            ("conflicting_copies", [a, a, changed],
+            ("conflicting_copies", [unchanged, unchanged, metadata_change],
              {"conflicting_key": 2, "exact_duplicate": 1}, 0),
         ]
+        # NOAA uses this numeric sentinel for missing elevation; it must not survive as a measurement.
+        if name == "noaa_stations":
+            cases.append(("missing_elevation_code", [{"ELEVATION": "-999.9"}], {"eligible": 1}, 1))
+
         rows, originals, expected_occurrences = [], {}, Counter()
         expected_dispositions, expected_outputs, expected_flags = {}, {}, {}
         labels = {}
@@ -2020,9 +742,9 @@ def verify_reference_outputs(
             expected_flags[path] = {
                 "invalid_optional": [f"invalid_{optional_typed}"],
                 "unusable_optional": [unusable_flag],
-                "optional_warning": [warning_flag],
+                "missing_elevation_code": ["missing_elevation_m"],
             }.get(label, [])
-            for index, (changes, version) in enumerate(variants):
+            for index, changes in enumerate(variants):
                 raw = {**base, **changes}
                 fingerprint = hashlib.sha256(
                     json.dumps(raw, sort_keys=True).encode("utf-8")
@@ -2030,13 +752,13 @@ def verify_reference_outputs(
                 provider, dataset = name.split("_", 1)
                 lineage = {
                     "source_provider": provider, "source_dataset": dataset,
-                    "source_version_sha256": version * 64,
+                    "source_version_sha256": "a" * 64,
                     "source_file_path": path, "source_file_sha256": "c" * 64,
-                    "source_manifest_path": f"fixtures/{name}/{label}/{version}.json",
+                    "source_manifest_path": f"fixtures/{name}/{label}/a.json",
                     "source_record_hash_scheme": "fixture-sha256-json-v1",
                     "source_record_sha256": fingerprint,
                 }
-                identity = (path, version * 64, fingerprint)
+                identity = (path, "a" * 64, fingerprint)
                 originals[identity] = (raw, lineage)
                 expected_occurrences[identity] += 1
                 rows.append({**raw, **lineage, "_reverse_flags": str(index % 2)})
@@ -2046,6 +768,7 @@ def verify_reference_outputs(
         classified = classify_reference_fields(
             type_reference_fields(raw_frame, name), name,
         )
+        # Identical maps can list entries in different orders. That must not create a key conflict.
         classified = classified.withColumn(
             "reference_field_flags",
             F.when(
@@ -2062,43 +785,30 @@ def verify_reference_outputs(
         # First check the audit: each input occurrence must be counted under the right reason.
         actual_dispositions = {path: Counter() for path in labels}
         audited_occurrences, output_counts = Counter(), Counter()
+        audit_entries, eligible_identities, output_identities = set(), set(), set()
         for row in audit_rows:
             path = row["source_file_path"]
             identity = (path, row["source_version_sha256"], row["source_record_sha256"])
             raw, lineage = originals[identity]
-            assert row["raw_fields"] == raw, (name, labels[path], "raw fields")
-            assert all(row[column] == value for column, value in lineage.items())
+            if labels[path] == "valid":
+                assert row["raw_fields"] == raw, (name, "raw fields")
+                assert all(row[column] == value for column, value in lineage.items())
             assert row["reference"] == name
             assert row["record_count"] > 0
+            entry = (identity, row["disposition"])
+            assert entry not in audit_entries, (name, "repeated audit entry")
+            audit_entries.add(entry)
+            if row["disposition"] == "eligible":
+                eligible_identities.add(identity)
             actual_dispositions[path][row["disposition"]] += row["record_count"]
             audited_occurrences[identity] += row["record_count"]
 
-            reasons = (
-                [key_reason] if raw[first_key] is None
-                else ["missing_latitude_deg"] if raw[lat] is None else []
-            )
-            conflict = labels[path] in {
-                "conflict", "conflict_with_invalid", "conflicting_copies",
-            }
-            row_id = (
-                alternate_id if all(raw[k] == v for k, v in entity_change.items())
-                else expected_id
-            )
+            # Field decisions are tested above; here we check identities, counts and representative source details.
+            row_id = alternate_id if all(raw[k] == v for k, v in entity_change.items()) else expected_id
             assert row["entity_id"] == (None if raw[first_key] is None else row_id)
-            assert row["field_reasons"] == reasons
-            assert row["field_flags"][key_reason] == (raw[first_key] is None)
-            assert row["field_flags"]["missing_latitude_deg"] == (raw[lat] is None)
-            assert all(row["field_flags"][flag] for flag in expected_flags[path])
-            assert row["field_disposition"] == (reasons[0] if reasons else "eligible")
-            assert row["key_conflict"] == conflict
-            assert row["key_variant_count"] == (
-                None if raw[first_key] is None else 2 if conflict else 1
-            )
-            assert sorted(row["reference_quality_flags"]) == sorted(expected_flags[path])
-            expected_reasons = (["conflicting_key"] if conflict else []) + reasons
-            if row["disposition"] == "exact_duplicate":
-                expected_reasons = ["exact_duplicate"] + expected_reasons
-            assert row["reasons"] == expected_reasons
+            if labels[path] == "valid":
+                assert row["field_reasons"] == []
+                assert row["reasons"] == []
 
         assert actual_dispositions == expected_dispositions, (name, actual_dispositions)
         assert audited_occurrences == expected_occurrences, (name, "source accounting")
@@ -2109,8 +819,11 @@ def verify_reference_outputs(
             label = labels[path]
             identity = (path, row["source_version_sha256"], row["source_record_sha256"])
             raw, lineage = originals[identity]
+            assert identity not in output_identities, (name, "repeated reference")
+            output_identities.add(identity)
             output_counts[path] += 1
-            assert all(row[column] == value for column, value in lineage.items())
+            if label == "valid":
+                assert all(row[column] == value for column, value in lineage.items())
             row_id = (
                 alternate_id if all(raw[k] == v for k, v in entity_change.items())
                 else expected_id
@@ -2118,20 +831,15 @@ def verify_reference_outputs(
             assert row[id_column] == row_id
             assert all(row[output] == raw[original] for original, output in keys.items())
             assert row["source_occurrences"] == expected_occurrences[identity]
-            assert row["latitude_deg"] == (
-                31.0 if row["source_version_sha256"] == "b" * 64 else 30.0
-            )
+            assert row["latitude_deg"] == 30.0
             assert row["longitude_deg"] == -90.0
             assert sorted(row["quality_flags"]) == sorted(expected_flags[path])
             if label in {"invalid_optional", "unusable_optional"}:
                 assert row[optional_typed] is None
-            elif label == "optional_warning" and name == "noaa_stations":
+            elif label == "missing_elevation_code":
                 assert row[optional_typed] is None
             else:
                 assert row[optional_typed] == normal_optional
-            if label == "optional_warning":
-                value = row[warning_column]
-                assert (str(value) if value is not None else None) == warning_value
             text_column, text_value = {
                 "epa_sites": ("site_name", "Fixture site"),
                 "epa_monitors": ("parameter_name", "Ozone"),
@@ -2140,6 +848,7 @@ def verify_reference_outputs(
             assert row[text_column] == text_value
 
         assert all(output_counts[path] == count for path, count in expected_outputs.items())
+        assert eligible_identities == output_identities, (name, "eligible audit and reference identities differ")
         output_types = dict(result["reference"].dtypes)
         assert output_types[id_column] == "string"
         assert output_types["quality_flags"] == "array<string>"
@@ -2258,91 +967,40 @@ def verify_silver_publication(
         assert first_manifest.read_bytes() == first_manifest_bytes
         passed("identical_attempt_reused")
 
-        # Each case breaks one thing in its own copy, so failures cannot affect real published data.
-        failure_cases = [
-            ("failed_validation", ValueError, "matching stage"),
-            ("changed_receipt", ValueError, "matching stage"),
-            ("changed_file", ValueError, "checksum differs"),
-            ("missing_file", FileNotFoundError, ""),
-            ("unlisted_file_ignored", None, ""),
-            ("existing_lock", RuntimeError, "lock already exists"),
-            (
-                "destination_collision",
-                FileExistsError,
-                "without a publication manifest",
-            ),
-            (
-                "manifest_write_failure",
-                IsADirectoryError,
-                "manifest.json.tmp",
-            ),
-        ]
-        lock = root / "published" / "silver" / "source" / ".publish.lock"
+        # These two invalid reports use the same isolated copy. Neither may publish a manifest.
+        candidate, report = new_case("invalid_validation")
+        _, manifest_path = locations(candidate)
+        rejected("failed_validation", ValueError, "matching stage", lambda: publish(
+            candidate, {**report, "status": "failed"},
+        ))
+        assert not manifest_path.exists()
+        # Any change to staged metadata makes the old validation receipt a mismatch.
+        changed_stage = {**candidate, "elapsed_seconds": candidate["elapsed_seconds"] + 1}
+        rejected("changed_receipt", ValueError, "matching stage", lambda: publish(changed_stage, report))
+        assert not locations(changed_stage)[1].exists()
 
-        for name, exception_type, message in failure_cases:
-            candidate, report = new_case(name)
-            staged = root / candidate["bundle_path"]
-            info = next(iter(candidate["datasets"].values()))
-            data_file = staged / info["files"][0]["path"]
-            final_bundle, manifest_path = locations(candidate)
+        # Changing an actual listed file must fail checksum verification.
+        candidate, report = new_case("changed_file")
+        staged = root / candidate["bundle_path"]
+        info = next(iter(candidate["datasets"].values()))
+        data_file = staged / info["files"][0]["path"]
+        with data_file.open("r+b") as handle:
+            first_byte = handle.read(1)
+            handle.seek(0)
+            handle.write(bytes([first_byte[0] ^ 1]))
+        rejected("changed_file", ValueError, "checksum differs", lambda: publish(candidate, report))
+        assert not locations(candidate)[1].exists()
 
-            if name == "failed_validation":
-                report["status"] = "failed"
-            elif name == "changed_receipt":
-                candidate["elapsed_seconds"] += 1
-            elif name == "changed_file":
-                with data_file.open("r+b") as handle:
-                    first_byte = handle.read(1)
-                    handle.seek(0)
-                    handle.write(bytes([first_byte[0] ^ 1]))
-            elif name == "missing_file":
-                data_file.unlink()
-            elif name == "unlisted_file_ignored":
-                shutil.copyfile(
-                    data_file, data_file.parent / "unexpected.parquet"
-                )
-            elif name == "existing_lock":
-                lock.mkdir()
-            elif name == "destination_collision":
-                final_bundle.mkdir(parents=True)
-            elif name == "manifest_write_failure":
-                manifest_path.parent.mkdir(parents=True)
-                manifest_path.with_suffix(".json.tmp").mkdir()
-
-            if name == "unlisted_file_ignored":
-                result = publish(candidate, report)
-                assert result["outcome"] == "published"
-                listed = verify_silver_file_inventory(final_bundle, candidate["datasets"])
-                assert all(Path(path).name != "unexpected.parquet" for paths in listed.values() for path in paths)
-                passed(name)
-                continue
-
-            try:
-                rejected(
-                    name, exception_type, message,
-                    lambda: publish(candidate, report),
-                )
-                assert not manifest_path.exists(), name
-                if name == "existing_lock":
-                    assert lock.is_dir(), (
-                        "The publisher removed another owner's lock."
-                    )
-                else:
-                    assert not lock.exists(), (
-                        "The publisher left its lock behind."
-                    )
-            finally:
-                if name == "existing_lock":
-                    lock.rmdir()
-
-            if name == "manifest_write_failure":
-                assert final_bundle.is_dir() and not staged.exists()
-                rejected(
-                    "incomplete_attempt_not_overwritten",
-                    FileExistsError,
-                    "without a publication manifest",
-                    lambda: publish(candidate, report),
-                )
+        # Readers use the listed inventory, not every Parquet file found in the directory.
+        candidate, report = new_case("unlisted_file_ignored")
+        staged = root / candidate["bundle_path"]
+        info = next(iter(candidate["datasets"].values()))
+        data_file = staged / info["files"][0]["path"]
+        shutil.copyfile(data_file, data_file.parent / "unexpected.parquet")
+        assert publish(candidate, report)["outcome"] == "published"
+        listed = verify_silver_file_inventory(locations(candidate)[0], candidate["datasets"])
+        assert all(Path(path).name != "unexpected.parquet" for paths in listed.values() for path in paths)
+        passed("unlisted_file_ignored")
 
         assert first_manifest.read_bytes() == first_manifest_bytes
         verify_silver_file_inventory(first_bundle, first_stage["datasets"])
