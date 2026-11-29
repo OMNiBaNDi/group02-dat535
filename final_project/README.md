@@ -20,6 +20,24 @@ the periods, without testing a causal relationship.
 | `period_catalogue` | Period start, end, duration, ozone summaries and accompanying temperatures. |
 | `monthly_coverage` | Monthly data availability, elevated hours and period counts. |
 
+## View a verified production result
+
+The 28 November 2026 production run found **74 periods containing 483 qualifying hours** at McAdory. The rule required ozone at or above **0.045 ppm for at least three consecutive UTC hours**. The monthly coverage table includes all 12 months of 2025, including months with no eligible ozone readings.
+
+To inspect the results, open the [GitHub Actions production run](https://github.com/OMNiBaNDi/group02-dat535/actions/runs/46194369721) and download `pipeline-prod-46194369721-1` from **Artifacts**. Extract the archive and open `pipeline.executed.ipynb`. Section **9.2b** shows a qualifying period alongside its individual hourly readings. Section **9.3** shows the monthly counts and observation coverage. These saved outputs can be read without rerunning Spark.
+
+GitHub retains this artifact until **28 December 2026**. The production run also saved its reports and executed notebook on the VM under:
+
+```text
+/home/ubuntu/dat535-final-project-data/prod/runs/d1a9dca84be6449ab7cb7d34c7b9bcef/reports/
+```
+
+To inspect the published Gold tables from an initialized VM notebook session, use the helper in the [pipeline notebook](notebooks/pipeline.ipynb) under **View a previous production run**:
+
+```python
+show_production_gold("d1a9dca84be6449ab7cb7d34c7b9bcef")
+```
+
 ## Run the project
 
 Run all commands below from the repository root. The VM setup expects
